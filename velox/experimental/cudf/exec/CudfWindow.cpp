@@ -724,12 +724,6 @@ bool CudfWindow::canRunOnGPU(
       if (!constExpr) {
         return true;
       }
-      if (constExpr->isNull()) {
-        if (reason) {
-          *reason = "Window frame offset must not be null";
-        }
-        return false;
-      }
 
       const auto constant = constExpr->toVariant();
       const int64_t offset = constExpr->type()->kind() == TypeKind::INTEGER

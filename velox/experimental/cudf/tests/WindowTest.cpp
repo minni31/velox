@@ -1973,7 +1973,7 @@ TEST_F(CudfWindowTest, nullRowsBounds) {
         std::string reason;
         EXPECT_FALSE(
             cudf_velox::CudfWindow::canRunOnGPU(*nullBoundPlan, &reason));
-        EXPECT_EQ(reason, "Window frame offset must not be null");
+        EXPECT_EQ(reason, "NULL frame offset is not supported");
         EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*nullBoundPlan));
       }
     }
