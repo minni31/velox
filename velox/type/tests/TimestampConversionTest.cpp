@@ -15,6 +15,9 @@
  */
 
 #include <functional>
+#include <limits>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include "velox/common/base/VeloxException.h"
@@ -611,6 +614,61 @@ TEST(DateTimeUtilTest, toGMT) {
   // which are both equivalent to 2019-03-10 10:00:00 UTC.
   ts = parseTimestamp("2019-03-10 02:00:00");
   EXPECT_THROW(ts.toGMT(*laZone), VeloxUserError);
+}
+
+TEST(DateTimeUtilTest, tryToGMT) {
+  struct TestCase {
+    const char* local;
+    const char* zone;
+    const char* expected;
+  };
+  const std::vector<TestCase> testCases{
+      {"1970-01-01 00:00:00.123456789",
+       "America/Los_Angeles",
+       "1970-01-01 08:00:00.123456789"},
+      {"2019-11-03 01:30:00.987654321",
+       "America/Los_Angeles",
+       "2019-11-03 08:30:00.987654321"},
+      {"1969-12-31 23:59:59.999999999",
+       "+05:30",
+       "1969-12-31 18:29:59.999999999"},
+  };
+  for (const auto& test : testCases) {
+    SCOPED_TRACE(test.local);
+    SCOPED_TRACE(test.zone);
+    auto timestamp = parseTimestamp(test.local);
+    const auto status = timestamp.tryToGMT(*tz::locateZone(test.zone));
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(timestamp, parseTimestamp(test.expected));
+  }
+}
+
+TEST(DateTimeUtilTest, tryToGMTError) {
+  const auto& zone = *tz::locateZone("America/Los_Angeles");
+  for (
+      const auto& [original, expected] :
+      std::vector<std::pair<Timestamp, std::string>>{
+          {parseTimestamp("2021-03-14 02:30:00.123456789"),
+           "2021-03-14 02:30:00 is in a gap between\n"
+           "2021-03-14 02:00:00 PST and\n"
+           "2021-03-14 03:00:00 PDT which are both equivalent to\n"
+           "2021-03-14 10:00:00 UTC"},
+          {Timestamp(Timestamp::kMinSeconds, 123),
+           fmt::format(
+               "Timepoint is outside of supported timestamp seconds since epoch range: [{}, {}], got {}",
+               std::numeric_limits<int64_t>::min() / 1'000,
+               std::numeric_limits<int64_t>::max() / 1'000,
+               Timestamp::kMinSeconds)},
+      }) {
+    SCOPED_TRACE(original.getSeconds());
+    auto timestamp = original;
+    const auto status = timestamp.tryToGMT(zone);
+    EXPECT_TRUE(status.isUserError());
+    EXPECT_EQ(status.message(), expected);
+    EXPECT_EQ(timestamp, original);
+    VELOX_ASSERT_USER_THROW(timestamp.toGMT(zone), expected);
+    EXPECT_EQ(timestamp, original);
+  }
 }
 
 TEST(DateTimeUtilTest, toTimezone) {
