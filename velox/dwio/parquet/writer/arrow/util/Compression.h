@@ -131,7 +131,7 @@ class ARROW_EXPORT Decompressor {
 
   /// \brief Reinitialize decompressor, making it ready for a new compressed
   /// stream.
-  virtual Status reset() = 0;
+  virtual ::arrow::Status reset() = 0;
 
   // XXX add methods for buffer size heuristics?
 };
@@ -275,7 +275,7 @@ class ARROW_EXPORT Codec {
 
  private:
   /// \brief Initializes the codec's resources.
-  virtual Status init();
+  virtual ::arrow::Status init();
 };
 
 } // namespace facebook::velox::parquet::arrow::util
