@@ -45,7 +45,6 @@ using arrow::DecimalType;
 using arrow::Field;
 using arrow::FieldVector;
 using arrow::KeyValueMetadata;
-using arrow::Status;
 using arrow::internal::checked_cast;
 
 using ArrowType = arrow::DataType;
@@ -53,6 +52,7 @@ using ArrowTypeId = arrow::Type;
 
 namespace facebook::velox::parquet::arrow::arrow {
 
+using ::arrow::Status;
 using schema::GroupNode;
 using schema::Node;
 using schema::NodePtr;

@@ -65,7 +65,6 @@ using arrow::ArrayData;
 using arrow::Datum;
 using arrow::ResizableBuffer;
 using arrow::Result;
-using arrow::Status;
 using arrow::internal::checked_cast;
 using arrow::internal::checked_pointer_cast;
 
@@ -76,6 +75,8 @@ fmt::underlying_t<Type::type> formatAs(Type::type type) {
 }; // namespace arrow
 
 namespace facebook::velox::parquet::arrow {
+
+using ::arrow::Status;
 using util::CodecOptions;
 
 namespace {

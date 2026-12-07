@@ -57,7 +57,6 @@
 using ::arrow::Buffer;
 using ::arrow::MemoryPool;
 using ::arrow::ResizableBuffer;
-using arrow::Status;
 using arrow::VisitNullBitmapInline;
 using arrow::internal::checked_cast;
 using std::string_view;
@@ -66,6 +65,9 @@ template <typename T>
 using ArrowPoolVector = std::vector<T, ::arrow::stl::allocator<T>>;
 
 namespace facebook::velox::parquet::arrow {
+
+using ::arrow::Status;
+
 namespace {
 
 template <typename T>
