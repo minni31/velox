@@ -515,6 +515,8 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         .within(std::chrono::microseconds(5'000'000))
         .wait();
 
+    queue_->close();
+
     // Wait for all task drivers to finish to avoid destroying the executor_
     // before task_ finished using it and causing a crash.
     waitForTaskDriversToFinish(task_.get());
