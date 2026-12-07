@@ -20,8 +20,6 @@ from typing import Any
 
 from deepdiff import DeepDiff
 
-import pyvelox.legacy as pv
-
 # Utility to export and diff function signatures.
 
 
@@ -70,6 +68,8 @@ def show_error(error_message, error_path):
 
 def export(args):
     """Exports Velox function signatures."""
+    import pyvelox.legacy as pv
+
     pv.clear_signatures()
 
     if args.spark:
@@ -94,6 +94,8 @@ def export(args):
 
 def export_aggregates(args):
     """Exports Velox Aggregate function signatures."""
+    import pyvelox.legacy as pv
+
     pv.clear_aggregate_signatures()
 
     if args.spark:
@@ -245,12 +247,22 @@ def bias_aggregates(args):
             else:
                 function_set.add(fn_name)
 
+    excluded_functions = function_set.intersection(args.exclude)
+    if excluded_functions:
+        print(
+            "Skipping aggregates excluded from biased fuzzing: "
+            f"{', '.join(sorted(excluded_functions))}"
+        )
+        function_set.difference_update(excluded_functions)
+
+    set_gh_output(f"{args.group}_aggregate_functions", bool(function_set))
+
     if function_set:
-        biased_functions = ",".join(function_set)
+        biased_functions = ",".join(sorted(function_set))
         with open(args.output_path, "w") as f:
             print(f"{biased_functions}", file=f, end="")
-
-        set_gh_output(f"{args.group}_aggregate_functions", True)
+    else:
+        print("No eligible aggregate functions remain; skipping biased fuzzing.")
 
     return 0
 
@@ -365,6 +377,14 @@ def parse_args(args):
         "--group",
         choices=["presto", "spark"],
         required=True,
+    )
+    bias_aggregate_command_parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="FUNCTION",
+        help="Exclude an aggregate and its companions from biased fuzzing. "
+        "May be repeated; signature compatibility checks still run.",
     )
     bias_aggregate_command_parser.add_argument("base", type=str)
     bias_aggregate_command_parser.add_argument("contender", type=str)

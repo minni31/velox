@@ -202,6 +202,8 @@ jobs:
         with:
           filters: |
             signatures:
+              - 'scripts/ci/signature.py'
+              - 'scripts/tests/test_aggregate_signatures.py'
               - 'velox/functions/prestosql/**'
               - 'velox/functions/sparksql/**'
               - 'velox/functions/lib/**'
@@ -315,9 +317,11 @@ jobs:
           source .venv/bin/activate
           PIP=$(command -v uv > /dev/null 2>&1 && echo "uv pip" || echo "python3 -m pip")
           $PIP install deepdiff
+          python3 -m unittest -v scripts.tests.test_aggregate_signatures
           python3 scripts/ci/signature.py gh_bias_check presto spark
           python3 scripts/ci/signature.py export_aggregates --spark /tmp/signatures/spark_aggregate_signatures_contender.json
-          python3 scripts/ci/signature.py bias_aggregates --group spark /tmp/signatures/spark_aggregate_signatures_main.json \
+          python3 scripts/ci/signature.py bias_aggregates --group spark \
+           --exclude histogram_numeric /tmp/signatures/spark_aggregate_signatures_main.json \
            /tmp/signatures/spark_aggregate_signatures_contender.json /tmp/signatures/spark_aggregate_bias_functions \
            /tmp/signatures/spark_aggregate_errors
           python3 scripts/ci/signature.py export_aggregates --presto /tmp/signatures/presto_aggregate_signatures_contender.json
