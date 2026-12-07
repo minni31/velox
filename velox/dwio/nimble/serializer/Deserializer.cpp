@@ -506,6 +506,7 @@ void Deserializer::createDeserializersForType(
                                       type,
                                       /*isInMapStream=*/false,
                                       options_.bufferPoolCapacity,
+                                      options_.rebindEncodings,
                                       pool_))
                               .second;
     NIMBLE_CHECK(
@@ -527,6 +528,7 @@ void Deserializer::createDeserializersForType(
                                         nanosType,
                                         /*isInMapStream=*/false,
                                         options_.bufferPoolCapacity,
+                                        options_.rebindEncodings,
                                         pool_))
                                 .second;
       NIMBLE_CHECK(
@@ -546,6 +548,7 @@ void Deserializer::createDeserializersForType(
                                         type,
                                         /*isInMapStream=*/false,
                                         options_.bufferPoolCapacity,
+                                        options_.rebindEncodings,
                                         pool_))
                                 .second;
       NIMBLE_CHECK(
@@ -572,6 +575,7 @@ void Deserializer::createDeserializersForType(
                                         type,
                                         /*isInMapStream=*/true,
                                         options_.bufferPoolCapacity,
+                                        options_.rebindEncodings,
                                         pool_))
                                 .second;
       NIMBLE_CHECK(
@@ -613,6 +617,7 @@ void Deserializer::createDeserializersForType(
                       keyPresenceType,
                       /*isInMapStream=*/false,
                       options_.bufferPoolCapacity,
+                      options_.rebindEncodings,
                       pool_))
               .second;
       NIMBLE_CHECK(
@@ -627,6 +632,7 @@ void Deserializer::createDeserializersForType(
                                              inMapType,
                                              /*isInMapStream=*/false,
                                              options_.bufferPoolCapacity,
+                                             options_.rebindEncodings,
                                              pool_))
                                      .second;
       NIMBLE_CHECK(
@@ -825,6 +831,10 @@ uint32_t Deserializer::appendBatch(
   const auto requiredBarrier = parser_->requiredBarrier();
   if (requiredBarrier) [[unlikely]] {
     decodeRun(run, output);
+
+    // Frees the previous run's stream buffers so the parser does not hold them
+    // while it reads this batch. reset() keeps this batch's cursor and header.
+    parser_->reset();
   }
 
   // Rows this batch exposes: the parser's rowRange (kTablet header) or the

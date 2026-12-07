@@ -39,11 +39,13 @@
 #include "velox/exec/Exchange.h"
 #include "velox/exec/FixedPointLoop.h"
 #include "velox/exec/FixedPointSplit.h"
+#include "velox/exec/FixedPointStatNames.h"
 #include "velox/exec/FixedPointVerdicts.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/PartitionFunction.h"
+#include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Split.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -356,10 +358,8 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
             builder.newPlan()
                 .stateSource("outer", schema)
                 .hashJoin(
-                    {"key"},
-                    {"ikey"},
+                    "key = ikey",
                     innerCountingNode(builder),
-                    "",
                     {"key", "val", "ival"})
                 .project({"key", "val + ival AS val"}),
             ConvergenceConfig::converging(
@@ -399,6 +399,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        /*onObserved=*/nullptr,
         options != nullptr ? options : &localOptions());
   }
 
@@ -422,36 +423,23 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
 
   // Runs 'task' until it ends: drains it in serial mode, or starts it and waits
   // for it in parallel mode.
+  // Runs 'task' to completion. Throws the task's error if it fails. Checks
+  // the contract a coordinator depends on: the task reaches a terminal state
+  // when the loop is done. Nothing else moves a fixed point off kRunning -- it
+  // has no drivers -- so without it taskCompletionFuture() would never resolve.
   static void runToEnd(exec::Task& task) {
     if (task.executionMode() == exec::Task::ExecutionMode::kSerial) {
       while (task.next() != nullptr) {
       }
+      EXPECT_TRUE(task.taskCompletionFuture().isReady());
     } else {
       task.start(/*maxDrivers=*/1);
       task.taskCompletionFuture().wait();
+      if (auto error = task.error()) {
+        std::rethrow_exception(error);
+      }
     }
-  }
-
-  // One call of FixedPointOptions::onIterationStats.
-  struct IterationReport {
-    std::vector<FixedPointOptions::NestingStep> nesting;
-    FixedPointIterationExecutionStats stats;
-  };
-
-  using IterationReports = folly::Synchronized<std::vector<IterationReport>>;
-
-  // localOptions() with an onIterationStats hook that appends each call to
-  // 'reports'.  Shared, since the loop's task holds the hook.
-  static FixedPointOptions reportingOptions(
-      std::shared_ptr<IterationReports> reports) {
-    auto options = localOptions();
-    options.onIterationStats =
-        [reports = std::move(reports)](
-            const std::vector<FixedPointOptions::NestingStep>& nesting,
-            const FixedPointIterationExecutionStats& stats) {
-          reports->wlock()->push_back({.nesting = nesting, .stats = stats});
-        };
-    return options;
+    EXPECT_EQ(task.state(), exec::TaskState::kFinished);
   }
 
   // Starts a task running 'plan', a producer whose partitioned output a fixed
@@ -479,12 +467,12 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         core::QueryCtx::create(cpuExecutor_.get()));
   }
 
-  // One worker's result: its shard rows and the number of iterations its loop
-  // ran (read from the worker's FixedPointLoop).
+  // One worker's result: its shard rows, the number of iterations its loop
+  // ran (read from the worker's FixedPointLoop) and its task's stats.
   struct WorkerRun {
     std::vector<std::pair<int64_t, int64_t>> rows;
     int64_t iterations;
-    FixedPointExecutionStats stats;
+    TaskStats taskStats;
   };
 
   // Drives a fixed point as N peer top-level worker tasks, the way a
@@ -555,7 +543,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
       results.push_back(
           {std::move(perWorker[d]),
            fixedPoint->iterations(),
-           fixedPoint->executionStats()});
+           workerList[d].task->taskStats()});
     }
     return results;
   }
@@ -644,6 +632,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
         /*memoryArbitrationPriority=*/0,
         /*spillDiskOpts=*/std::nullopt,
         /*onError=*/nullptr,
+        /*onObserved=*/nullptr,
         &options);
     core::PlanNodeId exchangeId;
     auto reader = TaskCursor::create({
@@ -819,12 +808,24 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase {
     return perWorker;
   }
 
-  // Waits until the loop of 'task' has run its initial plans, or fails after
-  // 10 seconds.
+  // Waits until the loop of 'task' has run its initial plans, which its task's
+  // stats then include, or fails after 10 seconds.
   static void waitForInitialization(exec::Task& task) {
+    const auto& node = *core::PlanNode::findFirstNode<FixedPointNode>(
+        task.planFragment().planNode.get());
+    auto initialized = [&] {
+      const auto planStats = toPlanStats(task.taskStats());
+      for (const auto& declaration : node.stateDeclarations()) {
+        if (declaration->initialPlan() != nullptr &&
+            !planStats.contains(declaration->initialPlan()->id())) {
+          return false;
+        }
+      }
+      return true;
+    };
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (task.fixedPoint()->executionStats().initializationNanos == 0) {
+    while (!initialized()) {
       VELOX_CHECK(
           task.isRunning() && std::chrono::steady_clock::now() < deadline,
           "Fixed point did not initialize: {}",
@@ -1060,10 +1061,8 @@ TEST_F(FixedPointTest, recursiveCte) {
               builder.newPlan()
                   .stateSource("result", schema)
                   .hashJoin(
-                      {"id"},
-                      {"src"},
+                      "id = src",
                       builder.newPlan().values(edges).planNode(),
-                      "",
                       {"dst", "depth"})
                   .project({"dst AS id", "depth + 1 AS depth"}),
               ConvergenceConfig::converging(
@@ -1115,10 +1114,8 @@ TEST_F(FixedPointTest, whenDeltaEmptyRecursiveCte) {
               builder.newPlan()
                   .stateSource("result", schema)
                   .hashJoin(
-                      {"id"},
-                      {"src"},
+                      "id = src",
                       builder.newPlan().values(edges).planNode(),
-                      "",
                       {"dst", "depth"})
                   .project({"dst AS id", "depth + 1 AS depth"}),
               ConvergenceConfig::whenDeltaEmpty(100),
@@ -1510,6 +1507,7 @@ TEST_F(FixedPointTest, serialModeRejectsShuffle) {
           /*memoryArbitrationPriority=*/0,
           /*spillDiskOpts=*/std::nullopt,
           /*onError=*/nullptr,
+          /*onObserved=*/nullptr,
           &localOptions()),
       "A serial fixed point cannot run a shuffling body");
 }
@@ -1935,14 +1933,18 @@ TEST_F(FixedPointTest, fixedStageOnSomeWorkers) {
     EXPECT_THAT(
         runs[worker].rows,
         testing::ElementsAre(std::pair<int64_t, int64_t>{worker, 3}));
+    const auto planStats = toPlanStats(runs[worker].taskStats);
+    const auto& stages = plan->as<FixedPointNode>()->body().stages();
     std::vector<size_t> bodyPlans;
-    for (const auto& planStats : runs[worker].stats.iterations[0].body.plans) {
-      bodyPlans.push_back(planStats.planIndex);
+    for (size_t i = 0; i < stages.size(); ++i) {
+      if (planStats.contains(stages[i].plan->id())) {
+        bodyPlans.push_back(i);
+      }
     }
     if (worker < 2) {
-      EXPECT_THAT(bodyPlans, testing::UnorderedElementsAre(0, 1, 2));
+      EXPECT_THAT(bodyPlans, testing::ElementsAre(0, 1, 2));
     } else {
-      EXPECT_THAT(bodyPlans, testing::UnorderedElementsAre(0, 2));
+      EXPECT_THAT(bodyPlans, testing::ElementsAre(0, 2));
     }
   }
 }
@@ -2117,17 +2119,6 @@ TEST_F(FixedPointTest, convergenceShuffle) {
       runOnWorkers(plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)});
   EXPECT_THAT(
       withIterations(runs), testing::UnorderedElementsAreArray(expected));
-
-  // Only worker 1 waits for the verdict, and its convergence time includes the
-  // wait.
-  for (const auto& iteration : runs[0].stats.iterations) {
-    EXPECT_EQ(0, iteration.convergence->verdictWaitNanos);
-  }
-  for (const auto& iteration : runs[1].stats.iterations) {
-    EXPECT_GE(
-        iteration.convergence->totalNanos,
-        iteration.convergence->verdictWaitNanos);
-  }
 }
 
 // A verdict plan can finish before it reads every worker's rows: here a limit
@@ -2206,6 +2197,192 @@ TEST_F(FixedPointTest, verdictEndsBeforePeerProducer) {
       testing::UnorderedElementsAreArray(expected));
 }
 
+// A body that does not shuffle keeps no worker waiting for its peers between
+// verdicts, so one worker can ask for the next iteration's verdict while
+// another has yet to ask for the current one. Here the second request for the
+// first verdict waits until a worker asks for the next, and FixedPointVerdicts
+// answers it "not converged".
+TEST_F(FixedPointTest, verdictRequestOrder) {
+  auto schema = ROW({"key", "val"}, BIGINT());
+
+  PlanBuilder builder;
+  auto plan = builder
+                  .fixedPoint(
+                      std::make_shared<VectorStateDeclaration>(
+                          "values",
+                          schema,
+                          builder.newPlan().tableScan(schema).planNode()),
+                      builder.newPlan()
+                          .stateSource("values", schema)
+                          .project({"key", "val + 1 AS val"}),
+                      ConvergenceConfig::globalVerdict(
+                          {
+                              builder.newPlan()
+                                  .stateSource("values", schema)
+                                  .partitionedOutput({}, 1)
+                                  .planNode(),
+                          },
+                          builder.newPlan()
+                              .exchange(schema, "Presto")
+                              .singleAggregation({}, {"max(val) AS m"})
+                              .project({"m >= 2 AS converged"})
+                              .planNode(),
+                          /*maxIterations=*/10),
+                      /*outputStateEntry=*/"values")
+                  .planNode();
+
+  auto verdicts = std::make_shared<FixedPointVerdicts>();
+  auto options = localOptions();
+  options.publishVerdict = [verdicts](
+                               const FixedPointOptions::LoopAddress& workerZero,
+                               int32_t iteration,
+                               bool converged) {
+    verdicts->publish(workerZero, iteration, converged);
+  };
+
+  // The first verdict's iteration, how many workers have asked for it, and
+  // the promise that releases the held request.
+  struct Requests {
+    std::optional<int32_t> first;
+    int32_t numFirst{0};
+    folly::SharedPromise<folly::Unit> next;
+  };
+  auto requests = std::make_shared<folly::Synchronized<Requests>>();
+  auto reordered = std::make_shared<std::atomic<bool>>(false);
+  options.awaitVerdict = [verdicts, requests, reordered](
+                             const FixedPointOptions::LoopAddress& workerZero,
+                             int32_t iteration,
+                             const folly::CancellationToken& /*cancel*/)
+      -> folly::SemiFuture<bool> {
+    bool hold{false};
+    bool release{false};
+    auto next = folly::SemiFuture<folly::Unit>::makeEmpty();
+    {
+      auto locked = requests->wlock();
+      if (!locked->first.has_value()) {
+        locked->first = iteration;
+      }
+      if (iteration == *locked->first && ++locked->numFirst == 2) {
+        hold = true;
+        next = locked->next.getSemiFuture();
+      }
+      release = iteration == *locked->first + 1 && !locked->next.isFulfilled();
+    }
+    if (hold) {
+      return std::move(next)
+          .within(std::chrono::seconds(30))
+          .defer([verdicts, workerZero, iteration](folly::Try<folly::Unit>&&) {
+            return verdicts->get(workerZero, iteration);
+          });
+    }
+    auto verdict = verdicts->get(workerZero, iteration);
+    if (release) {
+      reordered->store(true);
+      auto locked = requests->wlock();
+      if (!locked->next.isFulfilled()) {
+        locked->next.setValue();
+      }
+    }
+    return verdict;
+  };
+
+  std::vector<std::tuple<int64_t, int64_t, int64_t>> expected{
+      {0, 2, 2},
+      {1, 2, 2},
+      {2, 2, 2},
+  };
+  EXPECT_THAT(
+      withIterations(runOnWorkers(
+          plan,
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0), makeKeyValueRow(2, 0)},
+          options)),
+      testing::UnorderedElementsAreArray(expected));
+  EXPECT_TRUE(reordered->load());
+}
+
+// A loop whose verdict plan stops at the first row with val < 5. The body adds
+// 1 to each val and moves no rows between workers.
+core::PlanNodePtr firstUnconvergedRowPlan() {
+  auto schema = ROW({"key", "val"}, BIGINT());
+  PlanBuilder builder;
+  return builder
+      .fixedPoint(
+          std::make_shared<VectorStateDeclaration>(
+              "values", schema, builder.newPlan().tableScan(schema).planNode()),
+          builder.newPlan()
+              .stateSource("values", schema)
+              .project({"key", "val + 1 AS val"}),
+          ConvergenceConfig::globalVerdict(
+              {
+                  builder.newPlan()
+                      .stateSource("values", schema)
+                      .filter("val < 5")
+                      .limit(0, 1, /*isPartial=*/true)
+                      .partitionedOutput({}, 1)
+                      .planNode(),
+              },
+              builder.newPlan()
+                  .exchange(schema, "Presto")
+                  .limit(0, 1, /*isPartial=*/false)
+                  .singleAggregation({}, {"count(1) AS n"})
+                  .project({"n = 0 AS converged"})
+                  .planNode(),
+              /*maxIterations=*/10),
+          /*outputStateEntry=*/"values")
+      .planNode();
+}
+
+// Worker 0 decides each early verdict from its own unconverged row, without
+// waiting for its peers' rows, so it runs ahead: here it publishes the third
+// verdict while a peer has yet to receive the second, and FixedPointVerdicts
+// answers that peer "not converged".
+TEST_F(FixedPointTest, verdictRunAhead) {
+  auto verdicts = std::make_shared<FixedPointVerdicts>();
+  // Releases the first request for iteration 1 once iteration 2 is published.
+  auto published = std::make_shared<folly::SharedPromise<folly::Unit>>();
+  auto held = std::make_shared<std::atomic<bool>>(false);
+  auto ranAhead = std::make_shared<std::atomic<bool>>(false);
+
+  auto options = localOptions();
+  options.publishVerdict = [verdicts, published, held, ranAhead](
+                               const FixedPointOptions::LoopAddress& workerZero,
+                               int32_t iteration,
+                               bool converged) {
+    verdicts->publish(workerZero, iteration, converged);
+    if (iteration == 2) {
+      ranAhead->store(held->load());
+      published->setValue();
+    }
+  };
+  options.awaitVerdict = [verdicts, published, held](
+                             const FixedPointOptions::LoopAddress& workerZero,
+                             int32_t iteration,
+                             const folly::CancellationToken& /*cancel*/)
+      -> folly::SemiFuture<bool> {
+    if (iteration == 1 && !held->exchange(true)) {
+      return published->getSemiFuture()
+          .within(std::chrono::seconds(30))
+          .defer([verdicts, workerZero](folly::Try<folly::Unit>&&) {
+            return verdicts->get(workerZero, 1);
+          });
+    }
+    return verdicts->get(workerZero, iteration);
+  };
+
+  std::vector<std::tuple<int64_t, int64_t, int64_t>> expected{
+      {0, 5, 5},
+      {1, 5, 5},
+      {2, 5, 5},
+  };
+  EXPECT_THAT(
+      withIterations(runOnWorkers(
+          firstUnconvergedRowPlan(),
+          {makeKeyValueRow(0, 0), makeKeyValueRow(1, 0), makeKeyValueRow(2, 0)},
+          options)),
+      testing::UnorderedElementsAreArray(expected));
+  EXPECT_TRUE(ranAhead->load());
+}
+
 // A verdict that combines two statistics gathered by separate fragments: a sum
 // and a count of every worker's values.  Worker 0 alone reads both gathers and
 // shares its verdict.
@@ -2271,11 +2448,6 @@ TEST_F(FixedPointTest, convergenceFragments) {
       runOnWorkers(plan, {makeKeyValueRow(0, 0), makeKeyValueRow(1, 10)});
   EXPECT_THAT(
       withIterations(runs), testing::UnorderedElementsAreArray(expected));
-
-  // Only worker 1 waits for the verdict.
-  for (const auto& iteration : runs[0].stats.iterations) {
-    EXPECT_EQ(0, iteration.convergence->verdictWaitNanos);
-  }
 }
 
 // Only worker 0 runs the verdict plan, so a fixed point nested in it runs on
@@ -2547,13 +2719,12 @@ TEST_F(FixedPointTest, verdictFailures) {
       [](const FixedPointOptions::LoopAddress& /*workerZero*/,
          int32_t /*iteration*/,
          const folly::CancellationToken& /*cancel*/) {
-        return folly::makeSemiFuture<bool>(
-            std::runtime_error("Worker 0 is unreachable"));
+        return folly::makeSemiFutureWith(
+            []() -> bool { VELOX_FAIL("Worker 0 is unreachable"); });
       };
   VELOX_ASSERT_THROW(
       run(sumVerdict(builder, schema, "sum(val)", "total >= 100"), options),
-      "Failed to receive the convergence verdict from worker 0 for iteration "
-      "0: std::runtime_error: Worker 0 is unreachable");
+      "Worker 0 is unreachable");
 }
 
 // A complete KMeans, expressed with ordinary relational nodes -- no imperative
@@ -2633,8 +2804,7 @@ TEST_F(FixedPointTest, kMeans) {
                   // cluster has a null count, and the coalesce below
                   // then retains its old centroid.
                   .hashJoin(
-                      {"slot"},
-                      {"old_slot"},
+                      "slot = old_slot",
                       // Old centroids, renamed so the RIGHT join below
                       // can carry both sides.
                       builder.newPlan()
@@ -2644,7 +2814,6 @@ TEST_F(FixedPointTest, kMeans) {
                                "cx AS old_cx",
                                "cy AS old_cy"})
                           .planNode(),
-                      "",
                       {"old_slot", "old_cx", "old_cy", "sx", "sy", "cnt"},
                       core::JoinType::kRight)
                   // Velox has no divide(DOUBLE, BIGINT); cast the count
@@ -2801,8 +2970,7 @@ TEST_F(FixedPointTest, kMeansTwoWorkers) {
                            "sum(sy) AS gsy",
                            "sum(cnt) AS gcnt"})
                       .hashJoin(
-                          {"slot"},
-                          {"old_slot"},
+                          "slot = old_slot",
                           builder.newPlan()
                               .stateSource("centroids", centroidsType)
                               .project(
@@ -2810,7 +2978,6 @@ TEST_F(FixedPointTest, kMeansTwoWorkers) {
                                    "cx AS old_cx",
                                    "cy AS old_cy"})
                               .planNode(),
-                          "",
                           {"old_slot",
                            "old_cx",
                            "old_cy",
@@ -3184,12 +3351,10 @@ TEST_F(FixedPointTest, twoScannedInitialPlans) {
                       builder.newPlan()
                           .stateSource("values", valuesSchema)
                           .hashJoin(
-                              {"key"},
-                              {"skey"},
+                              "key = skey",
                               builder.newPlan()
                                   .stateSource("steps", stepsSchema)
                                   .planNode(),
-                              "",
                               {"key", "val", "delta"})
                           .project({"key", "val + delta AS val"}),
                       ConvergenceConfig::converging(
@@ -3274,12 +3439,10 @@ TEST_F(FixedPointTest, initialPlanMixesExchangeAndScan) {
                               .singleAggregation({"key"}, {"sum(val)"})
                               .project({"key", "a0 AS val"})
                               .hashJoin(
-                                  {"key"},
-                                  {"skey"},
+                                  "key = skey",
                                   builder.newPlan()
                                       .stateSource("steps", stepsSchema)
                                       .planNode(),
-                                  "",
                                   {"key", "val", "delta"})
                               .project({"key", "val + delta AS val"})
                               .planNode(),
@@ -3471,13 +3634,14 @@ TEST_F(FixedPointTest, verdictOwnDriver) {
         task.addSplit(node->id(), workersSplit({task.taskId()}));
         task.noMoreSplits(node->id());
       })
-      .copyResults(pool(), task);
+      .countResults(task);
 
-  const auto stats = task->fixedPoint()->executionStats();
-  const auto& plans = stats.iterations.at(0).convergence->plans;
-  ASSERT_EQ(2, plans.size());
-  EXPECT_EQ(4, plans[0].maxDrivers);
-  EXPECT_EQ(1, plans[1].maxDrivers);
+  const auto planStats = toPlanStats(task->taskStats());
+  const auto& stages =
+      node->as<FixedPointNode>()->convergenceConfig().plan->stages();
+  ASSERT_EQ(2, stages.size());
+  EXPECT_EQ(4, planStats.at(stages[0].plan->id()).numDrivers);
+  EXPECT_EQ(1, planStats.at(stages[1].plan->id()).numDrivers);
 }
 
 // The nodes above the fixed point run in the task's own pipeline, with the
@@ -3599,10 +3763,8 @@ TEST_F(FixedPointTest, nestedFixedPointRunsWithinItsPlansDrivers) {
                           builder.newPlan()
                               .stateSource("outer", outerSchema)
                               .hashJoin(
-                                  {"key"},
-                                  {"ikey"},
+                                  "key = ikey",
                                   innerCountingNode(builder),
-                                  "",
                                   {"val", "ival"})
                               .project({"val + ival >= 6 AS converged"})
                               .planNode(),
@@ -3685,6 +3847,7 @@ TEST_F(FixedPointTest, groupedExecutionIsRejected) {
           /*memoryArbitrationPriority=*/0,
           /*spillDiskOpts=*/std::nullopt,
           /*onError=*/nullptr,
+          /*onObserved=*/nullptr,
           &localOptions()),
       "A fixed point does not support grouped execution");
 }
@@ -3699,92 +3862,96 @@ TEST_F(FixedPointTest, twoFixedPoints) {
       "A plan fragment can run at most one FixedPointNode");
 }
 
-// The contract a coordinator depends on: the owning task reaches a terminal
-// state when the loop is done, in both modes.  Nothing else moves a fixed point
-// off kRunning -- it has no drivers -- so without this taskCompletionFuture()
-// would never resolve.
-TEST_F(FixedPointTest, taskReachesTerminalStateWhenLoopFinishes) {
-  {
-    auto task = makeTask(
-        countingNode(), exec::Task::ExecutionMode::kSerial, "terminal-serial");
-    runToEnd(*task);
-    EXPECT_EQ(task->state(), exec::TaskState::kFinished);
-    EXPECT_TRUE(task->taskCompletionFuture().isReady());
-    EXPECT_EQ(task->error(), nullptr);
-  }
-  {
-    auto task = makeTask(
-        countingNode(),
-        exec::Task::ExecutionMode::kParallel,
-        "terminal-parallel");
-    runToEnd(*task);
-    EXPECT_EQ(task->state(), exec::TaskState::kFinished);
-    EXPECT_EQ(task->error(), nullptr);
-  }
-}
-
-// The owning task reports what each phase of the loop ran: the initial plan,
-// one entry per iteration with its body and convergence chains, and the
-// verdicts.  Timings are not checked; they may be zero on a coarse clock.
-TEST_F(FixedPointTest, reportsExecutionStats) {
-  const std::vector<bool> expectedVerdicts{false, false, true};
+// The FixedPoint node's stats describe the loop, once per task: its
+// iterations, their wall times and its initialization time. The owning task's
+// stats also include the operators of the plans the loop runs, each summed over
+// its runs.
+TEST_F(FixedPointTest, stats) {
   for (auto mode :
        {exec::Task::ExecutionMode::kSerial,
         exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
-    auto task = makeTask(countingNode(), mode, "stats");
+    SCOPED_TRACE(exec::Task::toName(mode));
+    const auto plan = countingNode();
+    auto task = makeTask(plan, mode, "stats");
     runToEnd(*task);
-    ASSERT_EQ(task->error(), nullptr);
 
-    auto stats = task->fixedPointExecutionStats();
-    ASSERT_TRUE(stats.has_value());
-    ASSERT_THAT(stats->initializationPlans, testing::SizeIs(1));
-    EXPECT_THAT(
-        stats->initializationPlans[0].taskStats.pipelineStats,
-        testing::Not(testing::IsEmpty()));
-    std::vector<bool> verdicts;
-    for (size_t i = 0; i < stats->iterations.size(); ++i) {
-      const auto& iteration = stats->iterations[i];
-      EXPECT_EQ(iteration.iteration, i);
-      EXPECT_EQ(iteration.body.outputRows, 1);
-      ASSERT_THAT(iteration.body.plans, testing::SizeIs(1));
-      ASSERT_TRUE(iteration.convergence.has_value());
-      ASSERT_THAT(iteration.convergence->plans, testing::SizeIs(1));
-      EXPECT_EQ(iteration.convergence->plans[0].planIndex, 1);
-      verdicts.push_back(iteration.converged);
-    }
-    EXPECT_EQ(verdicts, expectedVerdicts);
+    const auto planStats = toPlanStats(task->taskStats());
+    auto statsFor = [&](const core::PlanNodePtr& node) -> const auto& {
+      // 'planStats' outlives the lambda.
+      // NOLINTNEXTLINE(facebook-hte-ReturnedReference)
+      return planStats.at(node->id());
+    };
+
+    const auto& loopStats = statsFor(plan);
+    EXPECT_EQ(loopStats.customCount(FixedPointStatNames::kNumIterations), 1);
+    EXPECT_EQ(loopStats.customSum(FixedPointStatNames::kNumIterations), 3);
+    EXPECT_EQ(
+        loopStats.customCount(FixedPointStatNames::kIterationWallNanos), 3);
+    EXPECT_EQ(loopStats.customCount(FixedPointStatNames::kInitWallNanos), 1);
+    EXPECT_FALSE(loopStats.customStats.contains(
+        std::string{FixedPointStatNames::kMaxIterationsReached}));
+
+    const auto nested = plan->as<FixedPointNode>()->nestedPlans();
+    ASSERT_EQ(nested.size(), 3);
+    // The initial plan runs once; the body and convergence once per
+    // iteration.
+    EXPECT_EQ(statsFor(nested[0]).outputRows, 1);
+    EXPECT_EQ(statsFor(nested[1]).outputRows, 3);
+    EXPECT_EQ(statsFor(nested[2]).outputRows, 3);
   }
-
-  auto plainTask = makeTask(
-      PlanBuilder()
-          .values({makeNamedRowVector("key", makeFlatVector<int64_t>({0}))})
-          .planNode(),
-      exec::Task::ExecutionMode::kSerial,
-      "plain");
-  EXPECT_FALSE(plainTask->fixedPointExecutionStats().has_value());
-  runToEnd(*plainTask);
 }
 
-// The statistics stay readable after the loop fails, which is when a caller
-// needs them most: when an iteration's body or convergence check fails, or when
-// the loop does not converge.  onIterationStats has received the iterations
-// that completed, and not the one that failed.
-TEST_F(FixedPointTest, executionStatsSurviveFailure) {
+// A loop that may stop at maxIterations without converging reports that it
+// did.
+TEST_F(FixedPointTest, maxIterationsReachedStat) {
+  auto schema = ROW({"key", "val"}, BIGINT());
+  PlanBuilder builder;
+  auto convergence = ConvergenceConfig::converging(
+      builder.newPlan()
+          .stateSource("values", schema)
+          .project({"val >= 10 AS converged"})
+          .planNode(),
+      /*maxIterations=*/2);
+  convergence.errorWhenMaxIterationReached = false;
+  const auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<VectorStateDeclaration>(
+                  "values",
+                  schema,
+                  builder.newPlan().values(makeKeyValueRow(0, 0)).planNode()),
+              builder.newPlan()
+                  .stateSource("values", schema)
+                  .project({"key AS next_key", "val + 1 AS next_val"}),
+              std::move(convergence),
+              /*outputStateEntry=*/"values")
+          .planNode();
+  auto task = makeTask(plan, exec::Task::ExecutionMode::kSerial, "bounded");
+  runToEnd(*task);
+
+  const auto loopStats = PlanNodeStats::extract(task->taskStats(), plan->id());
+  EXPECT_EQ(loopStats.customSum(FixedPointStatNames::kNumIterations), 2);
+  EXPECT_EQ(loopStats.customSum(FixedPointStatNames::kMaxIterationsReached), 1);
+}
+
+// The task's stats keep the runs and the iterations the loop completed after
+// it fails: when an iteration's body or convergence check fails, or when the
+// loop does not converge.
+TEST_F(FixedPointTest, statsSurviveFailure) {
   struct TestCase {
     std::string label;
     core::PlanNodePtr node;
     std::string error;
-    // Iterations the statistics record, one whose convergence check failed
-    // included.
-    size_t numRecordedIterations;
+    int64_t numBodyRuns;
+    int64_t numConvergenceRuns;
   };
   const std::vector<TestCase> testCases{
       {
           .label = "maxIterations",
           .node = countingNodeTo(/*target=*/100, /*maxIterations=*/2),
           .error = "Fixed point did not converge within 2 iterations",
-          .numRecordedIterations = 2,
+          .numBodyRuns = 2,
+          .numConvergenceRuns = 2,
       },
       // The body of iteration 2 divides by zero.
       {
@@ -3792,7 +3959,8 @@ TEST_F(FixedPointTest, executionStatsSurviveFailure) {
           .node = countingNodeWith(
               "val + 1 + 0 / (2 - val)", "val >= 100", /*maxIterations=*/100),
           .error = "division by zero",
-          .numRecordedIterations = 2,
+          .numBodyRuns = 2,
+          .numConvergenceRuns = 2,
       },
       // The convergence check of iteration 2 divides by zero.
       {
@@ -3800,107 +3968,37 @@ TEST_F(FixedPointTest, executionStatsSurviveFailure) {
           .node = countingNodeWith(
               "val + 1", "val / (3 - val) >= 100", /*maxIterations=*/100),
           .error = "division by zero",
-          .numRecordedIterations = 3,
+          .numBodyRuns = 3,
+          .numConvergenceRuns = 2,
       },
   };
   for (const auto& testCase : testCases) {
     SCOPED_TRACE(testCase.label);
-    auto reports = std::make_shared<IterationReports>();
-    const auto options = reportingOptions(reports);
     auto task = makeTask(
         testCase.node,
         exec::Task::ExecutionMode::kParallel,
-        fmt::format("failed-{}", testCase.label),
-        &options);
-    runToEnd(*task);
-    ASSERT_EQ(task->state(), exec::TaskState::kFailed);
-    VELOX_ASSERT_THROW(std::rethrow_exception(task->error()), testCase.error);
+        fmt::format("failed-{}", testCase.label));
+    VELOX_ASSERT_THROW(runToEnd(*task), testCase.error);
 
-    auto stats = task->fixedPointExecutionStats();
-    ASSERT_TRUE(stats.has_value());
-    ASSERT_THAT(
-        stats->iterations, testing::SizeIs(testCase.numRecordedIterations));
-    for (const auto& iteration : stats->iterations) {
-      EXPECT_FALSE(iteration.converged);
-    }
-    std::vector<int32_t> reported;
-    for (const auto& report : *reports->rlock()) {
-      reported.push_back(report.stats.iteration);
-    }
-    EXPECT_THAT(reported, testing::ElementsAre(0, 1));
+    const auto planStats = toPlanStats(task->taskStats());
+    const auto nested = testCase.node->as<FixedPointNode>()->nestedPlans();
+    // Each run of the body and the convergence check produces one row.
+    EXPECT_EQ(planStats.at(nested[1]->id()).outputRows, testCase.numBodyRuns);
+    EXPECT_EQ(
+        planStats.at(nested[2]->id()).outputRows, testCase.numConvergenceRuns);
+
+    // An iteration completes with its body.
+    const auto& loopStats = planStats.at(testCase.node->id());
+    EXPECT_EQ(
+        loopStats.customSum(FixedPointStatNames::kNumIterations),
+        testCase.numBodyRuns);
+    EXPECT_EQ(loopStats.customCount(FixedPointStatNames::kInitWallNanos), 1);
   }
 }
 
-// Only the first three iterations and the latest one keep their sub-tasks'
-// TaskStats, which bounds memory for long-running loops.  onIterationStats
-// receives every iteration with its TaskStats, in order.  Here the hook also
-// reads the task's statistics, whose latest iteration is the one reported, and
-// then throws, which the loop logs and ignores.
-TEST_F(FixedPointTest, executionStatsBoundDetailedIterations) {
-  auto detailed = [](const FixedPointIterationExecutionStats& iteration) {
-    return !iteration.body.plans[0].taskStats.pipelineStats.empty() &&
-        !iteration.convergence->plans[0].taskStats.pipelineStats.empty();
-  };
-  const std::vector<bool> expected{
-      true,
-      true,
-      true,
-      false,
-      false,
-      true,
-  };
-  for (auto mode :
-       {exec::Task::ExecutionMode::kSerial,
-        exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
-    auto reports = std::make_shared<IterationReports>();
-    auto options = reportingOptions(reports);
-    const exec::Task* reportingTask = nullptr;
-    std::vector<int32_t> latestInTaskStats;
-    options.onIterationStats =
-        [record = options.onIterationStats, &reportingTask, &latestInTaskStats](
-            const std::vector<FixedPointOptions::NestingStep>& nesting,
-            const FixedPointIterationExecutionStats& stats) {
-          record(nesting, stats);
-          latestInTaskStats.push_back(reportingTask->fixedPointExecutionStats()
-                                          ->iterations.back()
-                                          .iteration);
-          throw std::runtime_error("Injected statistics failure");
-        };
-    auto task = makeTask(
-        countingNodeTo(/*target=*/6, /*maxIterations=*/10),
-        mode,
-        "bounded",
-        &options);
-    reportingTask = task.get();
-    runToEnd(*task);
-    ASSERT_EQ(task->error(), nullptr);
-
-    auto stats = task->fixedPointExecutionStats();
-    ASSERT_TRUE(stats.has_value());
-    std::vector<bool> retained;
-    for (const auto& iteration : stats->iterations) {
-      retained.push_back(detailed(iteration));
-    }
-    EXPECT_EQ(retained, expected);
-
-    const auto lockedReports = reports->rlock();
-    ASSERT_EQ(lockedReports->size(), stats->iterations.size());
-    ASSERT_EQ(latestInTaskStats.size(), stats->iterations.size());
-    for (size_t i = 0; i < lockedReports->size(); ++i) {
-      const auto& report = (*lockedReports)[i];
-      EXPECT_THAT(report.nesting, testing::IsEmpty());
-      EXPECT_EQ(report.stats.iteration, i);
-      EXPECT_EQ(report.stats.converged, stats->iterations[i].converged);
-      EXPECT_TRUE(detailed(report.stats));
-      EXPECT_EQ(latestInTaskStats[i], i);
-    }
-  }
-}
-
-// A chain records each plan's driver limit, which the sub-task's own TaskStats
-// confirm.  The nodes above the fixed point run with the task's drivers.
-TEST_F(FixedPointTest, executionStatsRecordDrivers) {
+// The stages of the body share the iteration's drivers.  The nodes above the
+// fixed point run with the task's drivers.
+TEST_F(FixedPointTest, stageDrivers) {
   auto schema = ROW({"key", "val"}, BIGINT());
   PlanBuilder builder;
   auto fixedPoint =
@@ -3924,7 +4022,7 @@ TEST_F(FixedPointTest, executionStatsRecordDrivers) {
   auto options = localOptions();
   options.iterationMaxDrivers = 5;
   std::shared_ptr<exec::Task> task;
-  const auto result =
+  EXPECT_EQ(
       AssertQueryBuilder(builder.newPlan()
                              .addNode([&](const core::PlanNodeId& /*id*/,
                                           const core::PlanNodePtr& /*input*/) {
@@ -3935,25 +4033,21 @@ TEST_F(FixedPointTest, executionStatsRecordDrivers) {
           .maxDrivers(5)
           .fixedPointOptions(&options)
           .split(fixedPoint->id(), workersSplit({"w0"}))
-          .copyResults(pool(), task);
-  EXPECT_EQ(4, result->size());
+          .countResults(task),
+      4);
 
-  auto stats = task->fixedPointExecutionStats();
-  ASSERT_TRUE(stats.has_value());
-  ASSERT_THAT(stats->iterations, testing::SizeIs(1));
-  const auto& plans = stats->iterations[0].body.plans;
-  ASSERT_THAT(plans, testing::SizeIs(2));
-  EXPECT_EQ(plans[0].maxDrivers, 3);
-  EXPECT_EQ(plans[0].taskStats.numTotalDrivers, 3);
-  EXPECT_EQ(plans[1].maxDrivers, 2);
-  EXPECT_EQ(plans[1].taskStats.numTotalDrivers, 2);
+  const auto planStats = toPlanStats(task->taskStats());
+  const auto& stages = fixedPoint->as<FixedPointNode>()->body().stages();
+  ASSERT_EQ(stages.size(), 2);
+  EXPECT_EQ(planStats.at(stages[0].plan->id()).numDrivers, 3);
+  EXPECT_EQ(planStats.at(stages[1].plan->id()).numDrivers, 2);
   // The Project above the fixed point runs in the task's own pipeline.
   EXPECT_EQ(task->taskStats().numTotalDrivers, 5);
 }
 
-// A nested loop inherits onIterationStats and reports its own iterations, with
-// its nesting, before the outer iteration that ran it.
-TEST_F(FixedPointTest, onIterationStatsFromNestedLoop) {
+// The stats of a loop nested in the body reach the outer loop's task: the
+// inner loop runs once per outer iteration.
+TEST_F(FixedPointTest, nestedLoopStats) {
   const auto plan = nestedCountingNode();
   const auto& innerId =
       core::PlanNode::findFirstNode<FixedPointNode>(
@@ -3962,35 +4056,17 @@ TEST_F(FixedPointTest, onIterationStatsFromNestedLoop) {
   for (auto mode :
        {exec::Task::ExecutionMode::kSerial,
         exec::Task::ExecutionMode::kParallel}) {
-    SCOPED_TRACE(executionModeString(mode));
-    auto reports = std::make_shared<IterationReports>();
-    const auto options = reportingOptions(reports);
-    auto task = makeTask(plan, mode, "report-nested", &options);
+    SCOPED_TRACE(exec::Task::toName(mode));
+    auto task = makeTask(plan, mode, "nested-stats");
     runToEnd(*task);
-    ASSERT_EQ(task->error(), nullptr);
 
-    // One "{loop}{nesting}#{iteration}" per call, marked when it converged.
-    std::vector<std::string> calls;
-    for (const auto& report : *reports->rlock()) {
-      calls.push_back(
-          fmt::format(
-              "{}{}#{}{}",
-              report.nesting.empty() ? "outer" : "inner",
-              LocalFixedPoint::nestingSuffix(report.nesting),
-              report.stats.iteration,
-              report.stats.converged ? " converged" : ""));
-    }
-    EXPECT_THAT(
-        calls,
-        testing::ElementsAre(
-            fmt::format("inner/{}.0#0", innerId),
-            fmt::format("inner/{}.0#1", innerId),
-            fmt::format("inner/{}.0#2 converged", innerId),
-            "outer#0",
-            fmt::format("inner/{}.1#0", innerId),
-            fmt::format("inner/{}.1#1", innerId),
-            fmt::format("inner/{}.1#2 converged", innerId),
-            "outer#1 converged"));
+    const auto planStats = toPlanStats(task->taskStats());
+    const auto& inner = planStats.at(innerId);
+    EXPECT_EQ(inner.customCount(FixedPointStatNames::kNumIterations), 2);
+    EXPECT_EQ(inner.customSum(FixedPointStatNames::kNumIterations), 6);
+    EXPECT_EQ(
+        planStats.at(plan->id()).customSum(FixedPointStatNames::kNumIterations),
+        2);
   }
 }
 
@@ -4311,6 +4387,7 @@ DEBUG_ONLY_TEST_F(FixedPointTest, failedBodyPlanStopsChainFirst) {
       /*memoryArbitrationPriority=*/0,
       /*spillDiskOpts=*/std::nullopt,
       /*onError=*/nullptr,
+      /*onObserved=*/nullptr,
       &localOptions());
   task->addSplit(node->id(), workersSplit({task->taskId()}));
   task->noMoreSplits(node->id());
@@ -4894,7 +4971,7 @@ TEST_F(FixedPointTest, stepTableScan) {
             declaration,
             builder.newPlan()
                 .stateSource("n", schema)
-                .hashJoin({"x"}, {"y"}, scan, "", {"x"}),
+                .hashJoin("x = y", scan, {"x"}),
             noConvergence),
         fmt::format(
             "FixedPointNode: only an initial plan can read splits; other "
@@ -4912,7 +4989,7 @@ TEST_F(FixedPointTest, stepTableScan) {
             ConvergenceConfig::converging(
                 builder.newPlan()
                     .stateSource("n", schema, /*delta=*/false)
-                    .hashJoin({"x"}, {"y"}, scan, "", {"x"})
+                    .hashJoin("x = y", scan, {"x"})
                     .singleAggregation({}, {"count(1)"})
                     .project({"a0 = 0"})
                     .planNode(),
@@ -4978,8 +5055,7 @@ TEST_F(FixedPointTest, stepTableScan) {
             builder.newPlan()
                 .stateSource("n", schema)
                 .hashJoin(
-                    {"x"},
-                    {"y"},
+                    "x = y",
                     builder.newPlan()
                         .fixedPoint(
                             std::make_shared<VectorStateDeclaration>(
@@ -4987,7 +5063,6 @@ TEST_F(FixedPointTest, stepTableScan) {
                             builder.newPlan().stateSource("m", tableSchema),
                             noConvergence)
                         .planNode(),
-                    "",
                     {"x"}),
             noConvergence),
         fmt::format(
@@ -5109,13 +5184,11 @@ TEST_F(FixedPointTest, trailingTableScan) {
                           .filter("v < 3"),
                       ConvergenceConfig::whenDeltaEmpty(10))
                   .hashJoin(
-                      {"k"},
-                      {"tk"},
+                      "k = tk",
                       builder.newPlan()
                           .tableScan(ROW({"tk", "w"}, BIGINT()))
                           .capturePlanNodeId(scanId)
                           .planNode(),
-                      "",
                       {"w", "v"})
                   .planNode();
 
@@ -5235,13 +5308,11 @@ TEST_F(FixedPointTest, nestedInitialPlanTableScan) {
                                       .filter("v < 3"),
                                   ConvergenceConfig::whenDeltaEmpty(10))
                               .hashJoin(
-                                  {"k"},
-                                  {"tk"},
+                                  "k = tk",
                                   builder.newPlan()
                                       .tableScan(ROW("tk", BIGINT()))
                                       .capturePlanNodeId(joinScanId)
                                       .planNode(),
-                                  "",
                                   {"k", "v"})
                               .planNode(),
                           /*append=*/true),
@@ -5375,29 +5446,26 @@ TEST_F(FixedPointTest, nestedInnerShuffle) {
           .planNode();
 
   // Outer loop: local, adds the inner result to its own value each round.
-  auto plan = builder.newPlan()
-                  .fixedPoint(
-                      std::make_shared<VectorStateDeclaration>(
-                          "outer",
-                          outerSchema,
-                          builder.newPlan().tableScan(outerSchema).planNode()),
-                      builder.newPlan()
-                          .stateSource("outer", outerSchema)
-                          .hashJoin(
-                              {"key"},
-                              {"ikey"},
-                              innerFixedPoint,
-                              "",
-                              {"key", "val", "ival"})
-                          .project({"key", "val + ival AS val"}),
-                      ConvergenceConfig::converging(
-                          builder.newPlan()
-                              .stateSource("outer", outerSchema)
-                              .project({"val >= 6 AS converged"})
-                              .planNode(),
-                          100),
-                      /*outputStateEntry=*/"outer")
-                  .planNode();
+  auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<VectorStateDeclaration>(
+                  "outer",
+                  outerSchema,
+                  builder.newPlan().tableScan(outerSchema).planNode()),
+              builder.newPlan()
+                  .stateSource("outer", outerSchema)
+                  .hashJoin(
+                      "key = ikey", innerFixedPoint, {"key", "val", "ival"})
+                  .project({"key", "val + ival AS val"}),
+              ConvergenceConfig::converging(
+                  builder.newPlan()
+                      .stateSource("outer", outerSchema)
+                      .project({"val >= 6 AS converged"})
+                      .planNode(),
+                  100),
+              /*outputStateEntry=*/"outer")
+          .planNode();
 
   std::vector<std::pair<int64_t, int64_t>> expected{
       {0, 6},
@@ -5588,40 +5656,37 @@ TEST_F(FixedPointTest, nestedOuterAndInnerShuffle) {
   // plan, so that plan's sub-task runs a FixedPointLoop, and its
   // PartitionedOutput runs in that sub-task's own pipeline, under the
   // producer id peers read.
-  auto plan = builder.newPlan()
-                  .fixedPoint(
-                      {std::make_shared<VectorStateDeclaration>(
-                          "outer",
-                          outerSchema,
-                          builder.newPlan().tableScan(outerSchema).planNode())},
-                      {builder.newPlan()
-                           .stateSource("outer", outerSchema)
-                           .hashJoin(
-                               {"key"},
-                               {"ikey"},
-                               innerFixedPoint,
-                               "",
-                               {"key", "val", "ival"})
-                           .project({"key", "val + ival AS val"})
-                           .partitionedOutput(
-                               {"key"},
-                               kNumWorkers,
-                               /*replicateNullsAndAny=*/false,
-                               moduloSpec)
-                           .planNode(),
-                       builder.newPlan()
-                           .exchange(outerSchema, "Presto")
-                           .singleAggregation({"key"}, {"sum(val)"})
-                           .project({"key", "a0 AS val"})
-                           .planNode()},
-                      ConvergenceConfig::converging(
-                          builder.newPlan()
-                              .stateSource("outer", outerSchema)
-                              .project({"val >= 6 AS converged"})
-                              .planNode(),
-                          100),
-                      /*outputStateEntry=*/"outer")
-                  .planNode();
+  auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              {std::make_shared<VectorStateDeclaration>(
+                  "outer",
+                  outerSchema,
+                  builder.newPlan().tableScan(outerSchema).planNode())},
+              {builder.newPlan()
+                   .stateSource("outer", outerSchema)
+                   .hashJoin(
+                       "key = ikey", innerFixedPoint, {"key", "val", "ival"})
+                   .project({"key", "val + ival AS val"})
+                   .partitionedOutput(
+                       {"key"},
+                       kNumWorkers,
+                       /*replicateNullsAndAny=*/false,
+                       moduloSpec)
+                   .planNode(),
+               builder.newPlan()
+                   .exchange(outerSchema, "Presto")
+                   .singleAggregation({"key"}, {"sum(val)"})
+                   .project({"key", "a0 AS val"})
+                   .planNode()},
+              ConvergenceConfig::converging(
+                  builder.newPlan()
+                      .stateSource("outer", outerSchema)
+                      .project({"val >= 6 AS converged"})
+                      .planNode(),
+                  100),
+              /*outputStateEntry=*/"outer")
+          .planNode();
 
   // The inner loop yields 3 every outer round, so each worker goes 0 -> 3 -> 6
   // and stops on the second.
@@ -5689,40 +5754,37 @@ TEST_F(FixedPointTest, nestedInConsumerPlan) {
 
   // Outer loop: shuffles by key first, then adds the inner loop's result in
   // the consuming plan.
-  auto plan = builder.newPlan()
-                  .fixedPoint(
-                      {std::make_shared<VectorStateDeclaration>(
-                          "outer",
-                          outerSchema,
-                          builder.newPlan().tableScan(outerSchema).planNode())},
-                      {builder.newPlan()
-                           .stateSource("outer", outerSchema)
-                           .partitionedOutput(
-                               {"key"},
-                               kNumWorkers,
-                               /*replicateNullsAndAny=*/false,
-                               moduloSpec)
-                           .planNode(),
-                       builder.newPlan()
-                           .exchange(outerSchema, "Presto")
-                           .singleAggregation({"key"}, {"sum(val)"})
-                           .project({"key", "a0 AS val"})
-                           .hashJoin(
-                               {"key"},
-                               {"ikey"},
-                               innerFixedPoint,
-                               "",
-                               {"key", "val", "ival"})
-                           .project({"key", "val + ival AS val"})
-                           .planNode()},
-                      ConvergenceConfig::converging(
-                          builder.newPlan()
-                              .stateSource("outer", outerSchema)
-                              .project({"val >= 6 AS converged"})
-                              .planNode(),
-                          100),
-                      /*outputStateEntry=*/"outer")
-                  .planNode();
+  auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              {std::make_shared<VectorStateDeclaration>(
+                  "outer",
+                  outerSchema,
+                  builder.newPlan().tableScan(outerSchema).planNode())},
+              {builder.newPlan()
+                   .stateSource("outer", outerSchema)
+                   .partitionedOutput(
+                       {"key"},
+                       kNumWorkers,
+                       /*replicateNullsAndAny=*/false,
+                       moduloSpec)
+                   .planNode(),
+               builder.newPlan()
+                   .exchange(outerSchema, "Presto")
+                   .singleAggregation({"key"}, {"sum(val)"})
+                   .project({"key", "a0 AS val"})
+                   .hashJoin(
+                       "key = ikey", innerFixedPoint, {"key", "val", "ival"})
+                   .project({"key", "val + ival AS val"})
+                   .planNode()},
+              ConvergenceConfig::converging(
+                  builder.newPlan()
+                      .stateSource("outer", outerSchema)
+                      .project({"val >= 6 AS converged"})
+                      .planNode(),
+                  100),
+              /*outputStateEntry=*/"outer")
+          .planNode();
 
   // The inner loop yields 3 every outer round, so each worker goes 0 -> 3 -> 6
   // and stops on the second.

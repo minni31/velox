@@ -340,13 +340,11 @@ TEST_F(PlanNodeToStringTest, hashJoin) {
                   .values(data_)
                   .project({"c0 as t_c0", "c1 as t_c1"})
                   .hashJoin(
-                      {"t_c0"},
-                      {"u_c0"},
+                      "t_c0 = u_c0",
                       PlanBuilder()
                           .values(data_)
                           .project({"c0 as u_c0", "c1 as u_c1"})
                           .planNode(),
-                      "",
                       {"t_c0", "t_c1", "u_c1"})
                   .planNode();
 
@@ -359,13 +357,11 @@ TEST_F(PlanNodeToStringTest, hashJoin) {
              .values(data_)
              .project({"c0 as t_c0", "c1 as t_c1"})
              .hashJoin(
-                 {"t_c0"},
-                 {"u_c0"},
+                 "t_c0 = u_c0 AND t_c1 > u_c1",
                  PlanBuilder()
                      .values(data_)
                      .project({"c0 as u_c0", "c1 as u_c1"})
                      .planNode(),
-                 "t_c1 > u_c1",
                  {"t_c0", "t_c1", "u_c1"},
                  core::JoinType::kLeft)
              .planNode();
@@ -379,13 +375,11 @@ TEST_F(PlanNodeToStringTest, hashJoin) {
              .values(data_)
              .project({"c0 as t_c0", "c1 as t_c1"})
              .hashJoin(
-                 {"t_c0"},
-                 {"u_c0"},
+                 "t_c0 = u_c0",
                  PlanBuilder()
                      .values(data_)
                      .project({"c0 as u_c0", "c1 as u_c1"})
                      .planNode(),
-                 "",
                  {"t_c0", "t_c1"},
                  core::JoinType::kAnti,
                  true /*nullAware*/)
@@ -400,13 +394,11 @@ TEST_F(PlanNodeToStringTest, hashJoin) {
              .values(data_)
              .project({"c0 as t_c0", "c1 as t_c1"})
              .hashJoin(
-                 {"t_c0"},
-                 {"u_c0"},
+                 "t_c0 = u_c0",
                  PlanBuilder()
                      .values(data_)
                      .project({"c0 as u_c0", "c1 as u_c1"})
                      .planNode(),
-                 "",
                  {"t_c0", "t_c1"},
                  core::JoinType::kAnti,
                  false /*nullAware*/)
@@ -421,13 +413,11 @@ TEST_F(PlanNodeToStringTest, hashJoin) {
              .values(data_)
              .project({"c0 as t_c0", "c1 as t_c1"})
              .hashJoin(
-                 {"t_c0"},
-                 {"u_c0"},
+                 "t_c0 = u_c0",
                  PlanBuilder()
                      .values(data_)
                      .project({"c0 as u_c0", "c1 as u_c1"})
                      .planNode(),
-                 "",
                  {"t_c0", "t_c1"},
                  core::JoinType::kAnti,
                  false /*nullAware*/,
@@ -1109,6 +1099,17 @@ TEST_F(PlanNodeToStringTest, topNDenseRank) {
   topNRankPlanNodeToStringTest("dense_rank");
 }
 
+TEST_F(PlanNodeToStringTest, observe) {
+  auto op = PlanBuilder()
+                .tableScan(ROW({"a", "b"}, {VARCHAR(), BIGINT()}))
+                .observe({"count(b)", "max(b)"}, {"a"})
+                .planNode();
+  ASSERT_EQ("-- Observe[1]\n", op->toString());
+  ASSERT_EQ(
+      "-- Observe[1][a0 := count(ROW[\"b\"]), a1 := max(ROW[\"b\"])] -> a:VARCHAR\n",
+      op->toString(true, false));
+}
+
 TEST_F(PlanNodeToStringTest, markDistinct) {
   {
     SCOPED_TRACE("single-marker");
@@ -1225,10 +1226,8 @@ TEST_F(PlanNodeToStringTest, countingJoin) {
     return builder.newPlan()
         .values(data_)
         .hashJoin(
-            {"c0"},
-            {"u_c0"},
+            "c0 = u_c0",
             builder.newPlan().values(data_).project({"c0 as u_c0"}).planNode(),
-            "",
             {"c0", "c1"},
             joinType)
         .planNode();
@@ -1428,6 +1427,18 @@ TEST_F(PlanNodeToStringTest, fixedPointDistributed) {
   ASSERT_EQ(
       "-- FixedPoint[6][outputStateEntry: frontier, states: [frontier (vector, replace, initialized)], stages: 2, maxIterations: 3] -> key:BIGINT, val:BIGINT\n",
       plan->toString(true, false));
+  ASSERT_EQ(
+      "-- FixedPoint[6]\n"
+      "  Initial plan of \"frontier\":\n"
+      "  -- Values[0]\n"
+      "  Body stage 1:\n"
+      "  -- PartitionedOutput[2]\n"
+      "    -- StateSource[1]\n"
+      "  Body stage 2, root:\n"
+      "  -- Project[5]\n"
+      "    -- Aggregation[4]\n"
+      "      -- Exchange[3]\n",
+      plan->toString(false, true));
 }
 
 // A replicated state: every worker sums every worker's values, worker 0 decides

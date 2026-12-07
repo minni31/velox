@@ -90,6 +90,7 @@ set(
   FunctionResolutionTest.cpp
   SpillStatsTest.cpp
   MarkSortedTest.cpp
+  ObserveTest.cpp
   PartitionedOutputTest.cpp
   # group3 (~584s): SpillerTest 584 + 8 lightweight
   SpillerTest.cpp
@@ -128,6 +129,7 @@ set(
   # group6 (~467s): TableScanTest 189 + AggregationTest 105
   # + OrderBy 71 + HashTable 60 + RowNumber 42
   TableScanTest.cpp
+  DynamicFilterPushdownTest.cpp
   AggregationTest.cpp
   OrderByTest.cpp
   HashTableCacheTest.cpp
