@@ -580,17 +580,13 @@ void copyImpl<TypeKind::ARRAY>(
         static_cast<const DictionaryVector<velox::ComplexType>*>(&source);
 
     copyNulls(tgt, targetIndex, *dictSrc, sourceIndex, count);
-    // TODO: copying offsets. Do we look up the offsets or do we
-    // just materialize one by one? I think copyOne pattern is correct,
-    // but we need an efficient way to iterate the nulls.
-    auto tgtNulls = const_cast<uint64_t*>(tgt.rawNulls());
+    auto tgtNulls = tgt.rawNulls();
     auto tgtOffsets = const_cast<vector_size_t*>(tgt.rawOffsets());
     auto tgtSizes = const_cast<vector_size_t*>(tgt.rawSizes());
     auto childOffset = nextChildOffset(tgt, targetIndex);
     auto alphabet = dictSrc->valueVector()->as<ArrayVector>();
     for (auto idx = 0; idx < count; ++idx) {
-      // auto isNull = copyNull(tgt, targetIndex, source, sourceIndex);
-      auto isNull = bits::isBitNull(tgtNulls, sourceIndex + idx);
+      auto isNull = tgtNulls && bits::isBitNull(tgtNulls, targetIndex + idx);
       if (isNull) {
         tgtOffsets[targetIndex + idx] = childOffset;
         tgtSizes[targetIndex + idx] = 0;
@@ -598,10 +594,20 @@ void copyImpl<TypeKind::ARRAY>(
         auto wrappedIndex = dictSrc->wrappedIndex(sourceIndex + idx);
         // NOTE: it should not make sense for alphabet to have null rows, so
         // we don't need to do additional null checks or worry about overrides.
-        copyOne(type, tgt, targetIndex + idx, *alphabet, wrappedIndex);
         tgtOffsets[targetIndex + idx] = childOffset;
-        tgtSizes[targetIndex + idx] = alphabet->sizeAt(wrappedIndex);
-        childOffset += tgtSizes[targetIndex + idx];
+        auto size = alphabet->sizeAt(wrappedIndex);
+        tgtSizes[targetIndex + idx] = size;
+        if (size > 0) {
+          // Preserve the parent's bulk-copied size and nulls.
+          copy(
+              type->asArray().elementType(),
+              *tgt.elements(),
+              childOffset,
+              *alphabet->elements(),
+              alphabet->offsetAt(wrappedIndex),
+              size);
+        }
+        childOffset += size;
       }
     }
     return;
