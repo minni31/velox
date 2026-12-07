@@ -484,7 +484,10 @@ TEST_F(EncodeTest, outputBufferOwnership) {
     for (const auto& [charset, expected] : goldens) {
       SCOPED_TRACE(charset);
       for (const auto& [dictionary, lazy] :
-           {std::pair{false, false}, {true, false}, {true, true}}) {
+           {std::pair{false, false},
+            {false, true},
+            {true, false},
+            {true, true}}) {
         SCOPED_TRACE(dictionary);
         SCOPED_TRACE(lazy);
         testOutputLifetime(
@@ -517,6 +520,25 @@ TEST_F(EncodeTest, outputBufferOwnership) {
         /*constantCharset=*/true,
         expected == ascii ? std::nullopt
                           : std::optional<std::string>(expected));
+  }
+}
+
+TEST_F(EncodeTest, utf8ZeroCopyOutputLifetime) {
+  for (const bool dictionary : {false, true}) {
+    for (const bool lazy : {false, true}) {
+      SCOPED_TRACE(dictionary);
+      SCOPED_TRACE(lazy);
+      for (const bool constantCharset : {false, true}) {
+        SCOPED_TRACE(constantCharset);
+        ASSERT_NO_FATAL_FAILURE(testOutputLifetime(
+            std::string(128, 'A') + "\xF4\x8F\xBF\xBF",
+            "UTF-8",
+            dictionary,
+            lazy,
+            constantCharset,
+            std::nullopt));
+      }
+    }
   }
 }
 
@@ -907,37 +929,6 @@ TEST_F(EncodeTest, standardValidBoundaries) {
               evaluateOnce<std::string>(
                   expression, std::optional<std::string>(input)),
               expected);
-        }
-      }
-    }
-  }
-}
-
-TEST_F(EncodeTest, standardZeroCopyOutputLifetime) {
-  for (const auto* charset : {"UTF-8", "US-ASCII", "ISO-8859-1"}) {
-    SCOPED_TRACE(charset);
-    for (const bool dictionary : {false, true}) {
-      for (const bool lazy : {false, true}) {
-        SCOPED_TRACE(dictionary);
-        SCOPED_TRACE(lazy);
-        for (const bool constantCharset : {false, true}) {
-          SCOPED_TRACE(constantCharset);
-          ASSERT_NO_FATAL_FAILURE(testOutputLifetime(
-              std::string(128, 'A'),
-              charset,
-              dictionary,
-              lazy,
-              constantCharset,
-              std::nullopt));
-          if (std::string_view(charset) == "UTF-8") {
-            ASSERT_NO_FATAL_FAILURE(testOutputLifetime(
-                std::string(128, 'A') + "\xF4\x8F\xBF\xBF",
-                charset,
-                dictionary,
-                lazy,
-                constantCharset,
-                std::nullopt));
-          }
         }
       }
     }
