@@ -198,8 +198,32 @@ TEST_P(RoundTest, coarseScales) {
 }
 
 TEST_P(RoundTest, floatingPointScales) {
+  const auto check =
+      [this]<typename T>(const std::vector<std::tuple<T, int32_t, T>>& rows) {
+        checkRows<T>(rows);
+        for (const auto& [value, scale, expected] : rows) {
+          SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
+          EXPECT_EQ(
+              (evaluateOnce<T, T>(
+                  fmt::format("round(c0, cast({} as integer))", scale), value)),
+              expected);
+        }
+      };
+  const auto checkPositiveScales = [&check]<typename T>() {
+    check.template operator()<T>({
+        {T{1.25}, 1, static_cast<T>(1.3)},
+        {T{-1.25}, 1, static_cast<T>(-1.3)},
+        {T{1.125}, 1, static_cast<T>(1.1)},
+        {T{-1.125}, 1, static_cast<T>(-1.1)},
+        {T{12.125}, 2, static_cast<T>(12.13)},
+        {T{-12.125}, 2, static_cast<T>(-12.13)},
+    });
+  };
+  checkPositiveScales.template operator()<float>();
+  checkPositiveScales.template operator()<double>();
+
   const auto maximum = std::numeric_limits<double>::max();
-  const std::vector<std::tuple<double, int32_t, double>> rows{
+  check.template operator()<double>({
       {std::nextafter(25.0, 0.0), -1, 20.0},
       {std::nextafter(-25.0, 0.0), -1, -20.0},
       {maximum, -6, maximum},
@@ -207,14 +231,7 @@ TEST_P(RoundTest, floatingPointScales) {
       {maximum, -308, std::numeric_limits<double>::infinity()},
       {-maximum, -308, -std::numeric_limits<double>::infinity()},
       {maximum, std::numeric_limits<int32_t>::min(), 0.0},
-  };
-  checkRows<double>(rows);
-  for (const auto& [value, scale, expected] : rows) {
-    EXPECT_EQ(
-        (evaluateOnce<double, double>(
-            fmt::format("round(c0, cast({} as integer))", scale), value)),
-        expected);
-  }
+  });
 }
 
 TEST_P(RoundTest, floatingPointExtremePositiveScales) {
