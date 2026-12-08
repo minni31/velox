@@ -490,6 +490,8 @@ Mathematical Functions
     scales divide by ``10^abs(d)`` before rounding. When a positive-scale
     factor is infinite, the input is returned unchanged.
 
+    Spark floating-point ``round`` is not offloaded to the cuDF backend.
+
     Floating-point rounding uses native binary arithmetic rather than Java's
     decimal string representation, so results can differ from Spark. For
     example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.57`` in Velox and

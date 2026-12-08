@@ -341,6 +341,18 @@ void registerPrestoFunctions(const std::string& prefix) {
   setPrestoCastEnabled(true);
   registerPrestoArrayAccessFunctions(prefix);
 
+  registerRoundFunction(
+      prefix + "round",
+      {FunctionSignatureBuilder()
+           .returnType("double")
+           .argumentType("double")
+           .build(),
+       FunctionSignatureBuilder()
+           .returnType("double")
+           .argumentType("double")
+           .constantArgumentType("integer")
+           .build()});
+
   registerCudfFunction(
       prefix + "array_join",
       [](const std::string&,
