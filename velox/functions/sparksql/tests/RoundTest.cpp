@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <cmath>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -22,8 +24,8 @@ namespace {
 
 using velox::test::assertEqualVectors;
 
-class IntegralRoundTest : public SparkFunctionBaseTest,
-                          public testing::WithParamInterface<bool> {
+class RoundTest : public SparkFunctionBaseTest,
+                  public testing::WithParamInterface<bool> {
  protected:
   void SetUp() override {
     SparkFunctionBaseTest::SetUp();
@@ -129,21 +131,21 @@ class IntegralRoundTest : public SparkFunctionBaseTest,
   }
 };
 
-TEST_P(IntegralRoundTest, halfUpAndIdentity) {
+TEST_P(RoundTest, halfUpAndIdentity) {
   checkCommon<int8_t>();
   checkCommon<int16_t>();
   checkCommon<int32_t>();
   checkCommon<int64_t>();
 }
 
-TEST_P(IntegralRoundTest, int32MinScale) {
+TEST_P(RoundTest, int32MinScale) {
   checkMinimumScale<int8_t>();
   checkMinimumScale<int16_t>();
   checkMinimumScale<int32_t>();
   checkMinimumScale<int64_t>();
 }
 
-TEST_P(IntegralRoundTest, narrowOverflow) {
+TEST_P(RoundTest, narrowOverflow) {
   checkOverflow<int8_t>(127, -1, -126);
   checkOverflow<int8_t>(-128, -1, 126);
   checkOverflow<int16_t>(32'767, -1, -32'766);
@@ -156,7 +158,7 @@ TEST_P(IntegralRoundTest, narrowOverflow) {
       -9'223'372'036'854'775'807LL - 1, -1, 9'223'372'036'854'775'806LL);
 }
 
-TEST_P(IntegralRoundTest, coarseScales) {
+TEST_P(RoundTest, coarseScales) {
   checkRows<int8_t>({
       {127, -2, 100},
       {-128, -2, -100},
@@ -195,7 +197,74 @@ TEST_P(IntegralRoundTest, coarseScales) {
       -5'000'000'000'000'000'000LL, -19, 8'446'744'073'709'551'616LL);
 }
 
-TEST_P(IntegralRoundTest, tryAndEncodings) {
+TEST_P(RoundTest, floatingPointScales) {
+  const auto maximum = std::numeric_limits<double>::max();
+  const std::vector<std::tuple<double, int32_t, double>> rows{
+      {std::nextafter(25.0, 0.0), -1, 20.0},
+      {std::nextafter(-25.0, 0.0), -1, -20.0},
+      {maximum, -6, maximum},
+      {-maximum, -6, -maximum},
+      {maximum, -308, std::numeric_limits<double>::infinity()},
+      {-maximum, -308, -std::numeric_limits<double>::infinity()},
+      {maximum, std::numeric_limits<int32_t>::min(), 0.0},
+  };
+  checkRows<double>(rows);
+  for (const auto& [value, scale, expected] : rows) {
+    EXPECT_EQ(
+        (evaluateOnce<double, double>(
+            fmt::format("round(c0, cast({} as integer))", scale), value)),
+        expected);
+  }
+}
+
+TEST_P(RoundTest, floatingPointExtremePositiveScales) {
+  const auto check = [this]<typename T>() {
+    auto values = makeNullableFlatVector<T>(
+        {std::numeric_limits<T>::denorm_min(),
+         -std::numeric_limits<T>::denorm_min(),
+         T{2.5},
+         T{-2.5},
+         std::numeric_limits<T>::infinity(),
+         -std::numeric_limits<T>::infinity(),
+         std::numeric_limits<T>::quiet_NaN(),
+         std::nullopt});
+    for (const int32_t scale :
+         {309, 323, std::numeric_limits<int32_t>::max()}) {
+      SCOPED_TRACE(scale);
+      assertEqualVectors(
+          values,
+          evaluate(
+              fmt::format("round(c0, cast({} as integer))", scale),
+              makeRowVector({values})));
+      assertEqualVectors(
+          values,
+          evaluate(
+              "round(c0, c1)",
+              makeRowVector(
+                  {values,
+                   makeFlatVector<int32_t>(
+                       values->size(), [scale](auto) { return scale; })})));
+    }
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+}
+
+TEST_P(RoundTest, floatingPointZeroSigns) {
+  for (const auto value : {-0.0, -0.1}) {
+    const auto result =
+        evaluateOnce<double, double>("round(c0)", value).value();
+    EXPECT_EQ(result, 0.0);
+    EXPECT_FALSE(std::signbit(result));
+    const auto realResult =
+        evaluateOnce<float, float>("round(c0)", static_cast<float>(value))
+            .value();
+    EXPECT_EQ(realResult, 0.0f);
+    EXPECT_FALSE(std::signbit(realResult));
+  }
+}
+
+TEST_P(RoundTest, tryAndEncodings) {
   auto values =
       makeNullableFlatVector<int8_t>({25, 127, 35, -128, -25, std::nullopt});
   auto scales = makeFlatVector<int32_t>({-1, -1, -2, -1, 0, -1});
@@ -248,7 +317,7 @@ TEST_P(IntegralRoundTest, tryAndEncodings) {
               {makeConstant<int8_t>(127, 3), makeConstant<int32_t>(-1, 3)})));
 }
 
-TEST_P(IntegralRoundTest, ansiCapturedAtInitialization) {
+TEST_P(RoundTest, ansiCapturedAtInitialization) {
   auto input = makeRowVector(
       {makeFlatVector<int8_t>({127, 25}), makeFlatVector<int32_t>({-1, -1})});
   auto expression =
@@ -265,10 +334,7 @@ TEST_P(IntegralRoundTest, ansiCapturedAtInitialization) {
       evaluate("try(round(c0, c1))", input));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    SessionModes,
-    IntegralRoundTest,
-    testing::Values(false, true));
+INSTANTIATE_TEST_SUITE_P(SessionModes, RoundTest, testing::Values(false, true));
 
 } // namespace
 } // namespace facebook::velox::functions::sparksql::test

@@ -19,6 +19,7 @@
 #include <bitset>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <system_error>
 #include <type_traits>
 
@@ -27,11 +28,71 @@
 #include "velox/common/base/Status.h"
 #include "velox/functions/Macros.h"
 #include "velox/functions/lib/ToHex.h"
+#include "velox/functions/prestosql/ArithmeticImpl.h"
 #include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/type/DecimalArithmetic.h"
 
 namespace facebook::velox::functions::sparksql {
+
+/// Rounds floating-point inputs with DOUBLE working precision and positive
+/// zero results.
+template <typename TExec>
+struct RoundFunction {
+  /// Caches the scaling factor when the scale is constant.
+  template <typename TInput>
+  void initialize(
+      const std::vector<TypePtr>& /*inputTypes*/,
+      const core::QueryConfig& /*config*/,
+      const TInput* /*number*/,
+      const int32_t* scale = nullptr) {
+    if (scale != nullptr) {
+      scaleFactor_ = scalingFactor(*scale);
+    }
+  }
+
+  /// Rounds to decimal places using HALF_UP rounding.
+  template <typename TInput>
+  FOLLY_ALWAYS_INLINE void
+  call(TInput& result, const TInput& number, const int32_t scale = 0) {
+    if (!std::isfinite(number)) {
+      result = number;
+      return;
+    }
+
+    const double value = number;
+    const double factor = scaleFactor_ ? *scaleFactor_ : scalingFactor(scale);
+    double rounded = value;
+    if (scale < 0) {
+      if (!std::isfinite(factor)) {
+        rounded = 0;
+      } else {
+        // Preserve values whose spacing exceeds the rounding quantum.
+        const double spacing = std::abs(value - std::nextafter(value, 0.0));
+        if (spacing <= factor) {
+          rounded =
+              functions::round<double, int32_t>(value / factor, 0) * factor;
+        }
+      }
+    } else if (std::isfinite(factor)) {
+      rounded = functions::round<double, int32_t>(value, scale, factor);
+    }
+    result = static_cast<TInput>(rounded);
+    if (result == 0) {
+      result = 0;
+    }
+  }
+
+ private:
+  // Uses a positive factor so negative scales divide before rounding.
+  static double scalingFactor(int32_t scale) {
+    const int64_t exponent = scale < 0 ? -static_cast<int64_t>(scale) : scale;
+    return std::pow(10.0, static_cast<double>(exponent));
+  }
+
+  // Retains the factor only when the scale is constant.
+  std::optional<double> scaleFactor_;
+};
 
 /// Rounds integral values using HALF_UP and the session's overflow policy.
 /// Unlike Spark's JVM evaluator, extreme negative scales return zero without
