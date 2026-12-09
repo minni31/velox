@@ -24,9 +24,12 @@
 #include <folly/synchronization/Baton.h>
 #include <gmock/gmock.h>
 #include <barrier>
+#include <chrono>
+#include <functional>
 #include <thread>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 
@@ -299,6 +302,49 @@ TEST_F(CursorTest, cancelResumesBlockedConsumerInline) {
 
   cursor->task()->requestCancel().wait();
   ASSERT_TRUE(resumed.isReady());
+  std::move(resumed).get();
+}
+
+DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
+  constexpr std::chrono::seconds kTimeout{10};
+  folly::Baton<> driverEntered;
+  folly::Baton<> releaseDriver;
+  folly::CPUThreadPoolExecutor executor(1);
+  auto params = makeParams(/*serialExecution=*/false);
+  params.queryCtx = core::QueryCtx::create(&executor);
+  auto cursor = TaskCursor::create(params);
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal",
+      std::function<void(Driver*)>([&](Driver* /*unused*/) {
+        driverEntered.post();
+        releaseDriver.wait();
+      }));
+  auto cleanup = folly::makeGuard([&] {
+    cursor->task()->requestCancel();
+    releaseDriver.post();
+    executor.join();
+    cursor.reset();
+  });
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ASSERT_FALSE(cursor->moveNext(&future));
+  ASSERT_TRUE(future.valid());
+  ASSERT_TRUE(driverEntered.try_wait_for(kTimeout));
+  auto resumed =
+      std::move(future)
+          .via(&folly::InlineExecutor::instance())
+          .thenValue([cursor = cursor.get()](auto) {
+            ASSERT_TRUE(cursor->task()->allDriversClosedFuture().isReady());
+            // An inline retry must not wait for its own driver thread to exit.
+            ASSERT_TRUE(cursor->task()->taskCompletionFuture().isReady());
+            EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
+          });
+
+  auto cancellation = cursor->task()->requestCancel();
+  EXPECT_FALSE(cancellation.isReady());
+  releaseDriver.post();
+  ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
+  ASSERT_TRUE(resumed.wait(kTimeout));
   std::move(resumed).get();
 }
 
