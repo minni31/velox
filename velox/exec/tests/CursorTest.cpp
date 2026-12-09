@@ -337,9 +337,10 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
           driverEntered.post();
           releaseDriver.wait();
         }));
+    bool driverReleased{false};
     auto cleanup = folly::makeGuard([&] {
       cursor->task()->requestCancel();
-      if (!releaseDriver.try_wait()) {
+      if (!driverReleased) {
         releaseDriver.post();
       }
       executor.join();
@@ -365,6 +366,7 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
     EXPECT_FALSE(cancellation.isReady());
     EXPECT_FALSE(resumed.isReady());
     releaseDriver.post();
+    driverReleased = true;
     ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
     ASSERT_TRUE(resumed.wait(kTimeout).isReady());
     std::move(resumed).get();
