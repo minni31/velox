@@ -18,6 +18,7 @@
 
 #include <folly/OperationCancelled.h>
 #include <folly/Synchronized.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <filesystem>
 #include <optional>
@@ -349,7 +350,6 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
     queue_ =
         std::make_shared<TaskQueue>(params.bufferedBytes, params.outputPool);
 
-    // Captured as a shared_ptr by the consumer callback of task_.
     auto queueHolder = std::weak_ptr(queue_);
     std::optional<common::SpillDiskOptions> spillDiskOpts;
     if (!taskSpillDirectory_.empty()) {
@@ -400,6 +400,22 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         },
         params.onObserved,
         params.fixedPointOptions);
+
+    // An inline consumer waits for driver closure and thread exit in
+    // moveNext(). Task owns this notification, which runs outside its mutex.
+    task_->allDriversClosedFuture()
+        .via(&folly::InlineExecutor::instance())
+        .thenValue(
+            [task = task_.get()](auto) { return task->taskCompletionFuture(); })
+        .thenValue([queueHolder,
+                    cancellationToken = task_->getCancellationToken()](auto) {
+          // Successful completion can leave output queued for the consumer.
+          if (cancellationToken.isCancellationRequested()) {
+            if (auto queue = queueHolder.lock()) {
+              queue->close();
+            }
+          }
+        });
 
     if (beforeTaskStart_) {
       beforeTaskStart_(*task_);
@@ -514,8 +530,6 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
     task_->taskCompletionFuture()
         .within(std::chrono::microseconds(5'000'000))
         .wait();
-
-    queue_->close();
 
     // Wait for all task drivers to finish to avoid destroying the executor_
     // before task_ finished using it and causing a crash.
