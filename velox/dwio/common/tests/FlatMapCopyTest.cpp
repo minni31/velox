@@ -234,20 +234,76 @@ TEST_F(FlatMapCopyTest, dictionaryArraysWithoutElements) {
 }
 
 TEST_F(FlatMapCopyTest, dictionaryArrayEmptyMapElements) {
+  const std::string key(40, 'k');
+  const std::string value(50, 'v');
   auto alphabet = makeArrayVector(
-      {0, 1}, makeMapVectorFromJson<int64_t, int64_t>({R"({"1": 10})", "{}"}));
+      {0, 1},
+      makeMapVector(
+          {0, 1},
+          makeFlatVector<StringView>({StringView(key)}),
+          makeFlatVector<StringView>({StringView(value)})));
   auto source =
       BaseVector::wrapInDictionary(nullptr, makeIndices({1, 1}), 2, alphabet);
   const auto& type = source->type();
-  VectorPtr result;
+  for (bool reuse : {false, true}) {
+    SCOPED_TRACE(reuse);
+    VectorPtr result;
+    if (reuse) {
+      initializeVector(result, type, *pool(), {alphabet.get()});
+      copy(type, *result, 0, *alphabet, 0, alphabet->size());
+      auto maps = result->as<ArrayVector>()->elements()->as<MapVector>();
+      ASSERT_GT(
+          maps->mapKeys()->asFlatVector<StringView>()->stringBufferSize(), 0);
+      ASSERT_GT(
+          maps->mapValues()->asFlatVector<StringView>()->stringBufferSize(), 0);
+    }
+
+    initializeVector(result, type, *pool(), {source.get()});
+    auto maps = result->as<ArrayVector>()->elements()->as<MapVector>();
+    for (auto* child : {maps->mapKeys().get(), maps->mapValues().get()}) {
+      EXPECT_EQ(child->size(), 0);
+      EXPECT_TRUE(child->asFlatVector<StringView>()->stringBuffers().empty());
+    }
+
+    copy(type, *result, 0, *source, 0, source->size());
+
+    velox::test::assertEqualVectors(
+        makeArrayVector(
+            {0, 1},
+            makeMapVector(
+                {0, 0},
+                BaseVector::create(VARCHAR(), 0, pool()),
+                BaseVector::create(VARCHAR(), 0, pool()))),
+        result);
+    result->validate();
+  }
+}
+
+TEST_F(FlatMapCopyTest, emptyDictionaryArrayReusePreservesElementType) {
+  VectorPtr result = makeArrayVector(
+      {0},
+      makeRowVector({
+          makeFlatVector<int64_t>({10}),
+          makeFlatVector<int64_t>({20}),
+      }));
+  const auto physicalType = result->type();
+  auto alphabet = makeAllNullArrayVector(1, VARCHAR());
+  auto source =
+      BaseVector::wrapInDictionary(nullptr, makeIndices({0, 0}), 2, alphabet);
+  const auto& type = source->type();
+
   initializeVector(result, type, *pool(), {source.get()});
 
+  ASSERT_TRUE(result->type()->equivalent(*physicalType));
+  auto rows = result->as<ArrayVector>()->elements()->as<RowVector>();
+  ASSERT_NE(rows, nullptr);
+  EXPECT_EQ(rows->size(), 0);
+  for (const auto& child : rows->children()) {
+    EXPECT_EQ(child->size(), 0);
+  }
   copy(type, *result, 0, *source, 0, source->size());
-
   velox::test::assertEqualVectors(
-      makeArrayVector(
-          {0, 1}, makeMapVectorFromJson<int64_t, int64_t>({"{}", "{}"})),
-      result);
+      BaseVector::createNullConstant(physicalType, 2, pool()), result);
   result->validate();
 }
 
@@ -287,6 +343,49 @@ TEST_F(FlatMapCopyTest, dictionaryArrayStringLifetime) {
                  StringView(first)},
                 elementType)),
         result);
+  }
+}
+
+TEST_F(FlatMapCopyTest, dictionaryArrayStringReuse) {
+  const std::string value(40, 'a');
+  for (const auto& elementType : std::vector<TypePtr>{VARCHAR(), VARBINARY()}) {
+    for (bool nullArrays : {false, true}) {
+      SCOPED_TRACE(
+          testing::Message()
+          << elementType->toString() << ", nullArrays=" << nullArrays);
+      VectorPtr result;
+      {
+        auto source = makeArrayVector(
+            {0}, makeFlatVector<StringView>({StringView(value)}, elementType));
+        initializeVector(result, source->type(), *pool(), {source.get()});
+        copy(source->type(), *result, 0, *source, 0, source->size());
+      }
+      ASSERT_GT(
+          result->as<ArrayVector>()
+              ->elements()
+              ->asFlatVector<StringView>()
+              ->stringBufferSize(),
+          0);
+      auto alphabet = nullArrays
+          ? makeAllNullArrayVector(1, elementType)
+          : makeArrayVector({0}, BaseVector::create(elementType, 0, pool()));
+      auto source = BaseVector::wrapInDictionary(
+          nullptr, makeIndices({0, 0}), 2, alphabet);
+      const auto& type = source->type();
+
+      initializeVector(result, type, *pool(), {source.get()});
+
+      auto elements =
+          result->as<ArrayVector>()->elements()->asFlatVector<StringView>();
+      EXPECT_EQ(elements->size(), 0);
+      EXPECT_TRUE(elements->stringBuffers().empty());
+      copy(type, *result, 0, *source, 0, source->size());
+      auto expected = nullArrays
+          ? makeAllNullArrayVector(2, elementType)
+          : makeArrayVector({0, 0}, BaseVector::create(elementType, 0, pool()));
+      velox::test::assertEqualVectors(expected, result);
+      result->validate();
+    }
   }
 }
 

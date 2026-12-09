@@ -268,13 +268,11 @@ void initializeVectorImpl<TypeKind::ARRAY>(
   }
   origElementsVector.reset();
 
-  if (!elements.empty() || !vector->as<ArrayVector>()->elements()) {
-    initializeVectorFromRanges(
-        vector->as<ArrayVector>()->elements(),
-        type->asArray().elementType(),
-        pool,
-        elements);
-  }
+  initializeVectorFromRanges(
+      vector->as<ArrayVector>()->elements(),
+      type->asArray().elementType(),
+      pool,
+      elements);
 }
 
 void initializeMapVectorImpl(
@@ -343,14 +341,10 @@ void initializeMapVectorImpl(
 
   auto& mapType = type->asMap();
   auto& mapVector = dynamic_cast<MapVector&>(*vector);
-  if (!keys.empty() || !mapVector.mapKeys()) {
-    initializeVectorFromRanges(
-        mapVector.mapKeys(), mapType.keyType(), pool, keys);
-  }
-  if (!values.empty() || !mapVector.mapValues()) {
-    initializeVectorFromRanges(
-        mapVector.mapValues(), mapType.valueType(), pool, values);
-  }
+  initializeVectorFromRanges(
+      mapVector.mapKeys(), mapType.keyType(), pool, keys);
+  initializeVectorFromRanges(
+      mapVector.mapValues(), mapType.valueType(), pool, values);
 }
 
 template <>
@@ -430,8 +424,15 @@ void initializeVectorFromRanges(
     const TypePtr& type,
     memory::MemoryPool& pool,
     const std::vector<VectorRange>& ranges) {
+  // Preserve read-string-as-row types when there are no source ranges.
+  const auto resultType = ranges.empty() && vector ? vector->type() : type;
   VELOX_DYNAMIC_TYPE_DISPATCH(
-      initializeVectorImpl, type->kind(), vector, type, pool, ranges);
+      initializeVectorImpl,
+      resultType->kind(),
+      vector,
+      resultType,
+      pool,
+      ranges);
 }
 
 } // namespace
