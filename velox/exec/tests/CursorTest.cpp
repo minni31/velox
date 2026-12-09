@@ -344,7 +344,7 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
   EXPECT_FALSE(cancellation.isReady());
   releaseDriver.post();
   ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
-  ASSERT_TRUE(resumed.wait(kTimeout));
+  ASSERT_TRUE(resumed.wait(kTimeout).isReady());
   std::move(resumed).get();
 }
 
