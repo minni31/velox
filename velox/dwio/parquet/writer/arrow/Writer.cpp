@@ -63,6 +63,7 @@ using arrow::PrimitiveArray;
 using arrow::RecordBatch;
 using arrow::ResizableBuffer;
 using arrow::Result;
+using arrow::Status;
 using arrow::Table;
 using arrow::TimeUnit;
 
@@ -70,7 +71,6 @@ using arrow::internal::checked_cast;
 
 namespace facebook::velox::parquet::arrow::arrow {
 
-using ::arrow::Status;
 using schema::GroupNode;
 
 namespace {

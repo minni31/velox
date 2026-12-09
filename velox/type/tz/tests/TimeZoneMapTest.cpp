@@ -16,10 +16,6 @@
 
 #include <gtest/gtest.h>
 
-#include <limits>
-#include <utility>
-#include <vector>
-
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TestValue.h"
@@ -216,107 +212,6 @@ TEST(TimeZoneMapTest, offsetToSys) {
   ts = 1704096000;
   EXPECT_EQ(toSysTime("-08:00", ts), toSysTime("America/Los_Angeles", ts));
   EXPECT_NE(toSysTime("-07:00", ts), toSysTime("America/Los_Angeles", ts));
-}
-
-TEST(TimeZoneMapTest, tryToSys) {
-  const auto spring = duration_cast<seconds>(
-      date::sys_days{date::year{2021} / 3 / 14}.time_since_epoch());
-  const auto fall = duration_cast<seconds>(
-      date::sys_days{date::year{2021} / 11 / 7}.time_since_epoch());
-  struct TestCase {
-    std::string_view zone;
-    seconds local;
-    seconds expected;
-  };
-  const std::vector<TestCase> testCases{
-      {"UTC", seconds{0}, seconds{0}},
-      {"+05:30", seconds{0}, -hours{5} - minutes{30}},
-      {"-03:30", seconds{0}, hours{3} + minutes{30}},
-      {"America/Los_Angeles", seconds{-1}, hours{8} - seconds{1}},
-      {"America/Los_Angeles",
-       spring + hours{2} - seconds{1},
-       spring + hours{10} - seconds{1}},
-      {"America/Los_Angeles", spring + hours{3}, spring + hours{10}},
-      {"America/Los_Angeles",
-       fall + hours{1} + minutes{30},
-       fall + hours{8} + minutes{30}},
-  };
-  for (const auto& test : testCases) {
-    SCOPED_TRACE(test.zone);
-    SCOPED_TRACE(test.local.count());
-    const auto* zone = locateZone(test.zone);
-    const auto result = zone->tryToSys(test.local);
-    ASSERT_TRUE(result.hasValue());
-    EXPECT_EQ(result.value(), test.expected);
-    EXPECT_EQ(zone->toSysChecked(test.local), test.expected);
-  }
-}
-
-TEST(TimeZoneMapTest, tryToSysNonexistentTime) {
-  const auto spring = duration_cast<seconds>(
-      date::sys_days{date::year{2021} / 3 / 14}.time_since_epoch());
-  const auto* zone = locateZone("America/Los_Angeles");
-  for (const auto& [local, expected] :
-       std::vector<std::pair<seconds, std::string_view>>{
-           {spring + hours{2},
-            "2021-03-14 02:00:00 is in a gap between\n"
-            "2021-03-14 02:00:00 PST and\n"
-            "2021-03-14 03:00:00 PDT which are both equivalent to\n"
-            "2021-03-14 10:00:00 UTC"},
-           {spring + hours{3} - seconds{1},
-            "2021-03-14 02:59:59 is in a gap between\n"
-            "2021-03-14 02:00:00 PST and\n"
-            "2021-03-14 03:00:00 PDT which are both equivalent to\n"
-            "2021-03-14 10:00:00 UTC"},
-       }) {
-    SCOPED_TRACE(local.count());
-    const auto result = zone->tryToSys(local);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_TRUE(result.error().isUserError());
-    EXPECT_EQ(result.error().message(), expected);
-    VELOX_ASSERT_USER_THROW(zone->toSysChecked(local), expected);
-  }
-}
-
-TEST(TimeZoneMapTest, tryToSysOutOfRange) {
-  constexpr auto kMinSeconds = std::numeric_limits<int64_t>::min() / 1'000;
-  constexpr auto kMaxSeconds = std::numeric_limits<int64_t>::max() / 1'000;
-  const auto unsupportedYear = static_cast<int64_t>(date::year::max()) + 1;
-  const auto pastMaxYear = duration_cast<seconds>(
-      date::sys_days{date::year{unsupportedYear} / 1 / 1}.time_since_epoch());
-  for (const auto zoneName : {"+05:30", "America/Los_Angeles"}) {
-    SCOPED_TRACE(zoneName);
-    const auto* zone = locateZone(zoneName);
-    for (const auto local : {
-             std::numeric_limits<int64_t>::min(),
-             kMinSeconds - 1,
-             kMaxSeconds + 1,
-             std::numeric_limits<int64_t>::max(),
-         }) {
-      SCOPED_TRACE(local);
-      const auto expected = fmt::format(
-          "Timepoint is outside of supported timestamp seconds since epoch range: [{}, {}], got {}",
-          kMinSeconds,
-          kMaxSeconds,
-          local);
-      const auto result = zone->tryToSys(seconds{local});
-      ASSERT_TRUE(result.hasError());
-      EXPECT_TRUE(result.error().isUserError());
-      EXPECT_EQ(result.error().message(), expected);
-      VELOX_ASSERT_USER_THROW(zone->toSysChecked(seconds{local}), expected);
-    }
-
-    const auto expected = fmt::format(
-        "Timepoint is outside of supported year range: [{}, {}], got {}",
-        static_cast<int64_t>(date::year::min()),
-        static_cast<int64_t>(date::year::max()),
-        unsupportedYear);
-    const auto result = zone->tryToSys(pastMaxYear);
-    ASSERT_TRUE(result.hasError());
-    EXPECT_TRUE(result.error().isUserError());
-    EXPECT_EQ(result.error().message(), expected);
-    VELOX_ASSERT_USER_THROW(zone->toSysChecked(pastMaxYear), expected);
-  }
 }
 
 TEST(TimeZoneMapTest, timePointBoundary) {

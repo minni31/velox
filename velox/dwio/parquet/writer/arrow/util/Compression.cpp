@@ -28,8 +28,6 @@
 
 namespace facebook::velox::parquet::arrow::util {
 
-using ::arrow::Status;
-
 namespace {
 
 Status checkSupportsCompressionLevel(Compression::type type) {

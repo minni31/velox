@@ -29,7 +29,6 @@
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/CheckedArithmetic.h"
 #include "velox/common/base/Macros.h"
-#include "velox/common/base/Status.h"
 #include "velox/type/StringView.h"
 #include "velox/type/TimestampCalendar.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -389,11 +388,6 @@ struct Timestamp {
   VELOX_GPU_COMPATIBLE void toGMT(const tz::TimeZone& zone) {
     seconds_ = zone.toSysChecked(std::chrono::seconds(seconds_)).count();
   }
-
-  /// Converts local time in zone to GMT, preserving nanoseconds and resolving
-  /// ambiguous times to the earlier instant. Returns a user error for a
-  /// nonexistent or out-of-range local time, leaving this timestamp unchanged.
-  Status tryToGMT(const tz::TimeZone& zone);
 
   /// Assuming the timestamp represents a GMT time, converts it to the time at
   /// the same moment at zone. For example:

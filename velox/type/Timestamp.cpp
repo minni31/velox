@@ -17,7 +17,6 @@
 
 #include <charconv>
 #include <chrono>
-#include <utility>
 
 #include <folly/dynamic.h>
 
@@ -73,15 +72,6 @@ Timestamp::toTimePointMs(bool allowOverflow) const {
       milliseconds(allowOverflow ? toMillisAllowOverflow() : toMillis()));
   tz::validateRange(tp);
   return tp;
-}
-
-Status Timestamp::tryToGMT(const tz::TimeZone& zone) {
-  auto result = zone.tryToSys(std::chrono::seconds{seconds_});
-  if (result.hasError()) {
-    return std::move(result.error());
-  }
-  seconds_ = result.value().count();
-  return Status::OK();
 }
 
 const tz::TimeZone& Timestamp::defaultTimezone() {

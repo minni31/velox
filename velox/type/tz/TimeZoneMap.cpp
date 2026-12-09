@@ -21,11 +21,12 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
-#include <sstream>
 #include <stdexcept>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/base/Status.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/external/tzdb/exception.h"
 #include "velox/external/tzdb/tzdb_list.h"
 #include "velox/external/tzdb/zoned_time.h"
 #include "velox/type/tz/TimeZoneNames.h"
@@ -325,6 +326,34 @@ TDuration toSysImpl(
   return getZonedTime(tz, timePoint, choose).get_sys_time().time_since_epoch();
 }
 
+Expected<TimeZone::seconds> tryToSys(
+    TimeZone::seconds timestamp,
+    const tzdb::time_zone* zone,
+    std::chrono::minutes offset) {
+  VELOX_RETURN_UNEXPECTED_NOT_OK(
+      tryValidateRange(date::sys_time<TimeZone::seconds>{timestamp}));
+
+  if (zone == nullptr) {
+    return timestamp - offset;
+  }
+
+  const date::local_time<TimeZone::seconds> timePoint{timestamp};
+  const auto info = zone->get_info(timePoint);
+  switch (info.result) {
+    case tzdb::local_info::unique:
+    case tzdb::local_info::ambiguous:
+      // If the time is ambiguous, pick the earlier possibility to be consistent
+      // with Presto.
+      return timestamp - info.first.offset;
+    case tzdb::local_info::nonexistent: {
+      const tzdb::nonexistent_local_time error{timePoint, info};
+      return folly::makeUnexpected(Status::UserError("{}", error.what()));
+    }
+    default:
+      VELOX_FAIL("Unexpected local time conversion result: {}", info.result);
+  }
+}
+
 template <typename TDuration>
 TDuration toLocalImpl(
     const TDuration& timestamp,
@@ -538,42 +567,9 @@ TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
   }
 }
 
-Expected<TimeZone::seconds> TimeZone::tryToSys(
-    TimeZone::seconds timestamp) const {
-  VELOX_RETURN_UNEXPECTED_NOT_OK(
-      tryValidateRange(date::sys_time<seconds>{timestamp}));
-
-  if (tz_ == nullptr) {
-    return timestamp - offset_;
-  }
-
-  const date::local_time<seconds> timePoint{timestamp};
-  const auto info = tz_->get_info(timePoint);
-  switch (info.result) {
-    case tzdb::local_info::unique:
-    case tzdb::local_info::ambiguous:
-      return timestamp - info.first.offset;
-    case tzdb::local_info::nonexistent: {
-      // Match tzdb::nonexistent_local_time without throwing.
-      std::ostringstream message;
-      message << timePoint << " is in a gap between\n"
-              << date::local_seconds{info.first.end.time_since_epoch()} +
-              info.first.offset
-              << ' ' << info.first.abbrev << " and\n"
-              << date::local_seconds{info.second.begin.time_since_epoch()} +
-              info.second.offset
-              << ' ' << info.second.abbrev << " which are both equivalent to\n";
-      date::operator<<(message, info.first.end) << " UTC";
-      return folly::makeUnexpected(Status::UserError("{}", message.str()));
-    }
-    default:
-      VELOX_FAIL("Unexpected local time conversion result: {}", info.result);
-  }
-}
-
 TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
   try {
-    const auto result = tryToSys(timestamp);
+    const auto result = tryToSys(timestamp, tz_, offset_);
     VELOX_USER_CHECK(result.hasValue(), "{}", result.error().message());
     return result.value();
   } catch (const std::invalid_argument& error) {

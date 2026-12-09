@@ -23,8 +23,6 @@
 #include <utility>
 #include <vector>
 
-#include "velox/common/base/Status.h"
-
 namespace facebook::velox::tzdb {
 class time_zone;
 }
@@ -165,11 +163,6 @@ class TimeZone {
   /// Same conversion as to_local(). An out-of-range timestamp is a user error
   /// (see validateRange()). Timestamp::toTimezone() is built on it.
   seconds toLocalChecked(seconds timestamp) const;
-
-  /// Converts local time to system time, resolving an ambiguous time to the
-  /// earlier instant. Returns a user error for nonexistent or out-of-range
-  /// input.
-  Expected<seconds> tryToSys(seconds timestamp) const;
 
   /// Converts a local time to the system time of the same instant the way
   /// Presto does: an ambiguous local time resolves to the earlier of its two

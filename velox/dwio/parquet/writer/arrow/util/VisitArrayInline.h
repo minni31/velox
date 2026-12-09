@@ -20,7 +20,6 @@
 
 #include "arrow/array.h"
 #include "arrow/extension_type.h"
-#include "arrow/status.h"
 #include "arrow/visitor_generate.h"
 
 namespace facebook::velox::parquet::arrow::util {
@@ -51,14 +50,14 @@ namespace facebook::velox::parquet::arrow::util {
 /// VisitArrayInline(some_array, &visitor);
 /// ```.
 template <typename VISITOR, typename... ARGS>
-inline ::arrow::Status
+inline Status
 visitArrayInline(const Array& array, VISITOR* visitor, ARGS&&... args) {
   switch (array.type_id()) {
     ARROW_GENERATE_FOR_ALL_TYPES(ARRAY_VISIT_INLINE);
     default:
       break;
   }
-  return ::arrow::Status::NotImplemented("Type not implemented");
+  return Status::NotImplemented("Type not implemented");
 }
 
 #undef ARRAY_VISIT_INLINE
