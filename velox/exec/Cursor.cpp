@@ -16,6 +16,7 @@
 
 #include "velox/exec/Cursor.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/OperationCancelled.h>
 #include <folly/Synchronized.h>
 #include <folly/executors/InlineExecutor.h>
@@ -49,12 +50,18 @@ class TaskQueue {
   // Publishes the producer count under the lock shared with queue operations.
   void setNumProducers(int32_t numProducers);
 
+  // Must be set before producers start.
+  void setCancellationToken(folly::CancellationToken token) {
+    cancellationToken_ = std::move(token);
+  }
+
   // Adds a batch of rows to the queue and returns kNotBlocked if the
   // producer may continue. Returns kWaitForConsumer if the queue is
   // full after the addition and sets 'future' to a future that is
-  // realized when the producer may continue.
+  // realized when the producer may continue. May be null for producer
+  // completion.
   exec::BlockingReason
-  enqueue(RowVectorPtr vector, bool drained, velox::ContinueFuture& future);
+  enqueue(RowVectorPtr vector, bool drained, velox::ContinueFuture* future);
 
   // Returns the next batch if one is available. Otherwise returns nullptr and,
   // if more output may still arrive, sets 'future' to a future realized when
@@ -92,6 +99,8 @@ class TaskQueue {
   bool consumerBlocked_{false};
   ContinuePromise consumerPromise_{ContinuePromise::makeEmpty()};
   bool closed_{false};
+  // Defers consumer notifications during task termination.
+  folly::CancellationToken cancellationToken_;
 };
 
 void TaskQueue::setNumProducers(int32_t numProducers) {
@@ -102,7 +111,7 @@ void TaskQueue::setNumProducers(int32_t numProducers) {
 exec::BlockingReason TaskQueue::enqueue(
     RowVectorPtr vector,
     bool drained,
-    velox::ContinueFuture& future) {
+    velox::ContinueFuture* future) {
   if (!vector) {
     // Fulfilled after releasing 'mutex_': setValue() may resume a coroutine
     // consumer inline, which would re-enter the queue and deadlock on 'mutex_'.
@@ -124,7 +133,10 @@ exec::BlockingReason TaskQueue::enqueue(
       const bool allFinishedOrDrained = numProducers_.has_value() &&
           (producersFinished_ == numProducers_.value() ||
            numDrainedProducers_ == numProducers_.value());
-      if (consumerBlocked_ && allFinishedOrDrained) {
+      // Producer completion also runs during operator closure, before the
+      // driver is removed. Cancellation wakes the consumer after thread exit.
+      if (consumerBlocked_ && allFinishedOrDrained &&
+          !cancellationToken_.isCancellationRequested()) {
         consumerBlocked_ = false;
         wakeConsumer = std::move(consumerPromise_);
       }
@@ -149,7 +161,7 @@ exec::BlockingReason TaskQueue::enqueue(
     }
     queue_.push_back(std::move(entry));
     totalBytes_ += bytes;
-    if (consumerBlocked_) {
+    if (consumerBlocked_ && !cancellationToken_.isCancellationRequested()) {
       consumerBlocked_ = false;
       wakeConsumer = std::move(consumerPromise_);
     }
@@ -157,7 +169,7 @@ exec::BlockingReason TaskQueue::enqueue(
       auto [unblockPromise, unblockFuture] =
           makeVeloxContinuePromiseContract("TaskQueue::enqueue");
       producerUnblockPromises_.emplace_back(std::move(unblockPromise));
-      future = std::move(unblockFuture);
+      *future = std::move(unblockFuture);
       reason = exec::BlockingReason::kWaitForConsumer;
     }
   }
@@ -376,14 +388,14 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
           }
 
           if (!vector || !copyResult) {
-            return queue->enqueue(vector, drained, *future);
+            return queue->enqueue(vector, drained, future);
           }
           VectorPtr copy = encodedVectorCopy(
               {.pool = queue->pool(), .reuseSource = false}, vector);
           return queue->enqueue(
               std::static_pointer_cast<RowVector>(std::move(copy)),
               drained,
-              *future);
+              future);
         },
         0,
         std::move(spillDiskOpts),
@@ -400,6 +412,8 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         },
         params.onObserved,
         params.fixedPointOptions);
+
+    queue_->setCancellationToken(task_->getCancellationToken());
 
     // An inline consumer waits for driver closure and thread exit in
     // moveNext(). Task owns this notification, which runs outside its mutex.
