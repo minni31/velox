@@ -50,6 +50,26 @@ class RoundTest : public SparkFunctionBaseTest,
   }
 
   template <typename T>
+  void checkFloatingPointRows(
+      const std::vector<std::tuple<T, int32_t, T>>& rows) {
+    auto result = evaluate(
+        "round(c0, c1)",
+        makeRowVector(
+            {makeFlatVector<T, 0>(rows), makeFlatVector<int32_t, 1>(rows)}));
+    const auto* values = result->template as<SimpleVector<T>>();
+    for (vector_size_t i = 0; i < values->size(); ++i) {
+      const auto& [value, scale, expected] = rows[i];
+      SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
+      // Vector comparisons allow an epsilon, which hides one-ULP regressions.
+      EXPECT_EQ(values->valueAt(i), expected);
+      EXPECT_EQ(
+          (evaluateOnce<T, T>(
+              fmt::format("round(c0, cast({} as integer))", scale), value)),
+          expected);
+    }
+  }
+
+  template <typename T>
   void checkCommon() {
     checkRows<T>({
         {25, -1, 30},
@@ -198,19 +218,8 @@ TEST_P(RoundTest, coarseScales) {
 }
 
 TEST_P(RoundTest, floatingPointScales) {
-  const auto check =
-      [this]<typename T>(const std::vector<std::tuple<T, int32_t, T>>& rows) {
-        checkRows<T>(rows);
-        for (const auto& [value, scale, expected] : rows) {
-          SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
-          EXPECT_EQ(
-              (evaluateOnce<T, T>(
-                  fmt::format("round(c0, cast({} as integer))", scale), value)),
-              expected);
-        }
-      };
-  const auto checkPositiveScales = [&check]<typename T>() {
-    check.template operator()<T>({
+  const auto checkPositiveScales = [this]<typename T>() {
+    checkFloatingPointRows<T>({
         {T{1.25}, 1, static_cast<T>(1.3)},
         {T{-1.25}, 1, static_cast<T>(-1.3)},
         {T{1.125}, 1, static_cast<T>(1.1)},
@@ -223,14 +232,54 @@ TEST_P(RoundTest, floatingPointScales) {
   checkPositiveScales.template operator()<double>();
 
   const auto maximum = std::numeric_limits<double>::max();
-  check.template operator()<double>({
+  checkFloatingPointRows<double>({
       {std::nextafter(25.0, 0.0), -1, 20.0},
       {std::nextafter(-25.0, 0.0), -1, -20.0},
+      {std::nextafter(0x1p56, 0.0), -1, std::nextafter(0x1p56, 0.0)},
+      {0x1p56, -1, 0x1p56},
+      {std::nextafter(0x1p56, maximum), -1, std::nextafter(0x1p56, maximum)},
       {maximum, -6, maximum},
       {-maximum, -6, -maximum},
       {maximum, -308, std::numeric_limits<double>::infinity()},
       {-maximum, -308, -std::numeric_limits<double>::infinity()},
       {maximum, std::numeric_limits<int32_t>::min(), 0.0},
+  });
+}
+
+TEST_P(RoundTest, floatingPointCoarseScales) {
+  const std::vector<std::tuple<double, int32_t, double>> cases{
+      {std::nextafter(1.35e24, 0.0), -23, 1.3e24},
+      {1.35e24, -23, 1.4e24},
+      {std::nextafter(1.35e24, INFINITY), -23, 1.4e24},
+      {std::nextafter(6.05e210, 0.0), -209, 6.0e210},
+      {6.05e210, -209, 6.1e210},
+      {std::nextafter(6.05e210, INFINITY), -209, 6.1e210},
+      {std::nextafter(4.5e201, 0.0), -201, 4.0e201},
+      {4.5e201, -201, 5.0e201},
+      {std::nextafter(4.5e201, INFINITY), -201, 5.0e201},
+      {5e22, -23, 0.0},
+      {std::nextafter(5e22, INFINITY), -23, 1e23},
+      {1e23, -23, 1e23},
+      {9.5e24, -24, 1e25},
+      {9.99e307, -308, 1e308},
+      {std::nextafter(1.75e308, 0.0), -307, 1.7e308},
+      {1.75e308, -307, INFINITY},
+      {std::numeric_limits<double>::max(), -309, 0.0},
+      {std::numeric_limits<double>::max(),
+       std::numeric_limits<int32_t>::min(),
+       0.0},
+      {1.0, -23, 0.0},
+  };
+  std::vector<std::tuple<double, int32_t, double>> rows;
+  for (const auto& [value, scale, expected] : cases) {
+    rows.emplace_back(value, scale, expected);
+    rows.emplace_back(-value, scale, -expected);
+  }
+  checkFloatingPointRows(rows);
+  checkFloatingPointRows<float>({
+      {1.35e24f, -23, 1.4e24f},
+      {-1.35e24f, -23, -1.4e24f},
+      {std::numeric_limits<float>::max(), -38, 3e38f},
   });
 }
 
@@ -246,15 +295,28 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
          std::numeric_limits<T>::quiet_NaN(),
          std::nullopt});
     for (const int32_t scale :
-         {309, 323, std::numeric_limits<int32_t>::max()}) {
+         {309, 323, 324, std::numeric_limits<int32_t>::max()}) {
       SCOPED_TRACE(scale);
+      auto expected = makeNullableFlatVector<T>(
+          {std::is_same_v<T, double> && scale < 324
+               ? T{0}
+               : std::numeric_limits<T>::denorm_min(),
+           std::is_same_v<T, double> && scale < 324
+               ? T{0}
+               : -std::numeric_limits<T>::denorm_min(),
+           T{2.5},
+           T{-2.5},
+           std::numeric_limits<T>::infinity(),
+           -std::numeric_limits<T>::infinity(),
+           std::numeric_limits<T>::quiet_NaN(),
+           std::nullopt});
       assertEqualVectors(
-          values,
+          expected,
           evaluate(
               fmt::format("round(c0, cast({} as integer))", scale),
               makeRowVector({values})));
       assertEqualVectors(
-          values,
+          expected,
           evaluate(
               "round(c0, c1)",
               makeRowVector(
@@ -265,6 +327,22 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
   };
   check.template operator()<float>();
   check.template operator()<double>();
+  checkFloatingPointRows<double>({
+      {1.26e-310, 311, 1.3e-310},
+      {-1.26e-310, 311, -1.3e-310},
+      {2.5e-309, 309, 3.0e-309},
+      {-2.5e-309, 309, -3.0e-309},
+      {std::numeric_limits<double>::denorm_min(), 323, 0.0},
+      {5 * std::numeric_limits<double>::denorm_min(), 323, 2e-323},
+      {std::numeric_limits<double>::denorm_min(),
+       324,
+       std::numeric_limits<double>::denorm_min()},
+      {1e-300, 309, 1e-300},
+      {1e-308, 309, 1e-308},
+      {std::nextafter(0x1p-970, 0.0), 309, std::nextafter(0x1p-970, 0.0)},
+      {0x1p-970, 309, 0x1p-970},
+      {0x1p-324, 323, 0x1p-324},
+  });
 }
 
 TEST_P(RoundTest, floatingPointZeroSigns) {
@@ -278,6 +356,16 @@ TEST_P(RoundTest, floatingPointZeroSigns) {
             .value();
     EXPECT_EQ(realResult, 0.0f);
     EXPECT_FALSE(std::signbit(realResult));
+  }
+  for (const auto& [value, scale] : std::vector<std::pair<double, int32_t>>{
+           {-5e22, -23},
+           {-std::numeric_limits<double>::denorm_min(), 323},
+           {-0.0, std::numeric_limits<int32_t>::max()}}) {
+    const auto result =
+        evaluateOnce<double, double, int32_t>("round(c0, c1)", value, scale)
+            .value();
+    EXPECT_EQ(result, 0.0);
+    EXPECT_FALSE(std::signbit(result));
   }
 }
 

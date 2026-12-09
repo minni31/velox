@@ -341,6 +341,8 @@ void registerPrestoFunctions(const std::string& prefix) {
   setPrestoCastEnabled(true);
   registerPrestoArrayAccessFunctions(prefix);
 
+  // Spark floating-point ROUND stays on the CPU because its scale and
+  // positive-zero semantics differ from cuDF's.
   registerRoundFunction(
       prefix + "round",
       {FunctionSignatureBuilder()

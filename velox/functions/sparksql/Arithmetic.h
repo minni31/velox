@@ -35,6 +35,14 @@
 
 namespace facebook::velox::functions::sparksql {
 
+namespace detail {
+
+/// Rounds finite values at scales below -22 or above 308 without inexact
+/// power-of-ten intermediates.
+double roundLargeScale(double value, int32_t scale);
+
+} // namespace detail
+
 /// Rounds floating-point inputs with DOUBLE working precision and positive
 /// zero results.
 template <typename TExec>
@@ -45,7 +53,7 @@ struct RoundFunction {
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& /*config*/,
       const TInput* /*number*/,
-      const int32_t* scale = nullptr) {
+      const int32_t* scale) {
     if (scale != nullptr) {
       scaleFactor_ = scalingFactor(*scale);
     }
@@ -61,21 +69,25 @@ struct RoundFunction {
     }
 
     const double value = number;
-    const double factor = scaleFactor_ ? *scaleFactor_ : scalingFactor(scale);
     double rounded = value;
-    if (scale < 0) {
-      if (!std::isfinite(factor)) {
-        rounded = 0;
-      } else {
-        // Preserve values whose spacing exceeds the rounding quantum.
-        const double spacing = std::abs(value - std::nextafter(value, 0.0));
-        if (spacing <= factor) {
-          rounded =
-              functions::round<double, int32_t>(value / factor, 0) * factor;
+    if (scale < -22 || scale > 308) {
+      rounded = detail::roundLargeScale(value, scale);
+    } else {
+      const double factor = scaleFactor_ ? *scaleFactor_ : scalingFactor(scale);
+      if (scale < 0) {
+        // Only large magnitudes can have spacing greater than the quantum.
+        if (std::abs(value) >=
+            factor / std::numeric_limits<double>::epsilon()) {
+          const double spacing = std::abs(value - std::nextafter(value, 0.0));
+          if (spacing > factor) {
+            result = number;
+            return;
+          }
         }
+        rounded = functions::round<double, int32_t>(value / factor, 0) * factor;
+      } else {
+        rounded = functions::round<double, int32_t>(value, scale, factor);
       }
-    } else if (std::isfinite(factor)) {
-      rounded = functions::round<double, int32_t>(value, scale, factor);
     }
     result = static_cast<TInput>(rounded);
     if (result == 0) {
