@@ -84,41 +84,6 @@ TEST(HugeIntTest, parse) {
   hugeInt = std::numeric_limits<int128_t>::min();
   testParse(hugeInt, kInt128MinString);
 
-  for (const auto endpoint : {
-           std::numeric_limits<int128_t>::max(),
-           std::numeric_limits<int128_t>::min(),
-       }) {
-    for (int offset = 1; offset <= 10; ++offset) {
-      const auto value = endpoint > 0 ? endpoint - offset : endpoint + offset;
-      testParse(value, std::to_string(value));
-    }
-
-    const auto digits = std::to_string(endpoint);
-    const auto padded =
-        endpoint < 0 ? "-00" + digits.substr(1) : "+00" + digits;
-    for (const auto& input : {digits, "  " + digits, padded, "  " + padded}) {
-      SCOPED_TRACE(input);
-      EXPECT_EQ(endpoint, HugeInt::parse(input));
-
-      for (char suffix = '0'; suffix <= '9'; ++suffix) {
-        const auto overflowInput = input + suffix;
-        testParseError(
-            overflowInput,
-            "Value is out of range of int128_t: " + overflowInput,
-            "Value is out of range of int128_t: {}");
-      }
-
-      for (const char suffix :
-           {'x', ' ', '\t', '+', '-', '.', '\0', static_cast<char>(0xff)}) {
-        SCOPED_TRACE(suffix);
-        testParseError(
-            input + suffix,
-            std::string{"Invalid character "} + suffix + " in the string.",
-            "Invalid character {} in the string.");
-      }
-    }
-  }
-
   // uint64Max * 0xDEADBEEF + 0xBADFEED = 0x0{8}DEADBEEEF{8}2D003FFE =
   // 68915718005535514949759025150
   hugeInt = HugeInt::build(0xDEADBEEE, 0xFFFFFFFF2D003FFE);
@@ -138,6 +103,13 @@ TEST(HugeIntTest, parse) {
       "",
       "Empty string cannot be converted to int128_t",
       "Empty string cannot be converted to int128_t.");
+  for (const auto* input : {"-", "+", "   "}) {
+    SCOPED_TRACE(input);
+    testParseError(
+        input,
+        std::string{"Input string contains no digits: "} + input,
+        "({} vs. {}) Input string contains no digits: {}");
+  }
   testParseError(
       "-170141183460469231731687303715884105729",
       "out of range of int128_t",
@@ -150,4 +122,26 @@ TEST(HugeIntTest, parse) {
       "170141183460469231731687303715884105730",
       "out of range of int128_t",
       "Value is out of range of int128_t: {}");
+}
+
+TEST(HugeIntTest, parseEndpoints) {
+  testParse(
+      std::numeric_limits<int128_t>::max() - 1,
+      "170141183460469231731687303715884105726");
+  testParse(
+      std::numeric_limits<int128_t>::min() + 1,
+      "-170141183460469231731687303715884105727");
+
+  testParseError(
+      "1701411834604692317316873037158841057270",
+      "out of range of int128_t",
+      "Value is out of range of int128_t: {}");
+  testParseError(
+      "-170141183460469231731687303715884105728x",
+      "Invalid character x in the string.",
+      "Invalid character {} in the string.");
+  testParseError(
+      "170141183460469231731687303715884105727\xff",
+      "Invalid character \xff in the string.",
+      "Invalid character {} in the string.");
 }

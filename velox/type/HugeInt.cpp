@@ -37,6 +37,8 @@ int128_t HugeInt::parse(const std::string& str) {
     negative = true;
   }
 
+  VELOX_CHECK_LT(idx, str.size(), "Input string contains no digits: {}", str);
+
   // Accumulate negatively because int128_t cannot represent the magnitude of
   // its minimum value.
   const int128_t limit = negative ? std::numeric_limits<int128_t>::min()
