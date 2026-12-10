@@ -117,6 +117,18 @@ TEST_F(HashTest, longDecimal) {
   EXPECT_EQ(hash<int128_t>(DecimalUtil::kLongDecimalMax), -817514053);
   EXPECT_EQ(hash<int128_t>(-12345678), -1198355617);
   EXPECT_EQ(hash<int128_t>(std::nullopt), 42);
+
+  const std::vector<std::pair<int128_t, int32_t>> byteTailCases{
+      {128, -544'401'882},
+      {-128, 775'851'899},
+  };
+  for (const auto& [input, expected] : byteTailCases) {
+    SCOPED_TRACE(testing::PrintToString(input));
+    EXPECT_EQ(
+        evaluateOnce<int32_t>(
+            "hash(c0)", DECIMAL(38, 0), std::optional<int128_t>{input}),
+        expected);
+  }
 }
 
 // Spark CLI select timestamp_micros(12345678) to get the Timestamp.
@@ -174,6 +186,17 @@ TEST_F(HashTest, stringInt32) {
   EXPECT_EQ(hash("", std::nullopt), 142593372);
   EXPECT_EQ(hash(std::nullopt, 0), 933211791);
   EXPECT_EQ(hash("", 0), 1143746540);
+
+  for (const std::string expression :
+       {"hash(c1, c0)", "hash(c1, cast(c0 as varbinary))"}) {
+    SCOPED_TRACE(expression);
+    EXPECT_EQ(
+        evaluateOnce<int32_t>(
+            expression,
+            std::optional<std::string>{"\x80"},
+            std::optional<int32_t>{1}),
+        -1'469'297'464);
+  }
 }
 
 TEST_F(HashTest, double) {
