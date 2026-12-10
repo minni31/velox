@@ -1397,6 +1397,12 @@ TEST_F(GroupedExecutionTest, destroyCursorOnTerminationBeforeFirstSplit) {
                          cursor.reset();
                          EXPECT_FALSE(deleted.isReady());
                        });
+    auto cleanup = folly::makeGuard([&] {
+      cursor.reset();
+      if (resumed.valid()) {
+        resumed.wait();
+      }
+    });
 
     switch (state) {
       case TaskState::kCanceled:
