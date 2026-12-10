@@ -37,6 +37,7 @@ void countFlatMapSizes(
   }
 }
 
+// Computes ARRAY and MAP sizes with the legacy-null policy fixed at creation.
 class SizeFunction final : public exec::VectorFunction {
  public:
   explicit SizeFunction(bool legacySizeOfNull)
@@ -147,14 +148,14 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> sizeSignatures() {
           .typeVariable("T")
           .returnType("integer")
           .argumentType("array(T)")
-          .argumentType("boolean")
+          .constantArgumentType("boolean")
           .build(),
       exec::FunctionSignatureBuilder()
           .typeVariable("K")
           .typeVariable("V")
           .returnType("integer")
           .argumentType("map(K,V)")
-          .argumentType("boolean")
+          .constantArgumentType("boolean")
           .build()};
 }
 

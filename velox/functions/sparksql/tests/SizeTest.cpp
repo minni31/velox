@@ -377,17 +377,30 @@ TEST_F(SizeTest, invalidLegacySizeOfNullIsDeferred) {
 }
 
 TEST_F(SizeTest, fuzzableSignatures) {
-  const auto signatures = getFunctionSignatures().at("size");
+  const auto signatures = getFunctionSignatures();
   auto vectorFuzzer =
       std::make_shared<VectorFuzzer>(VectorFuzzer::Options{}, pool());
   velox::fuzzer::ExpressionFuzzer::Options options;
   options.enableComplexTypes = true;
-  for (const auto& signature : signatures) {
+  options.specialForms = "";
+  const auto outputType = ROW("result", INTEGER());
+  for (const auto& signature : signatures.at("size")) {
     SCOPED_TRACE(signature->toString());
     velox::fuzzer::ExpressionFuzzer expressionFuzzer{
-        {{"size", {signature}}}, 0, vectorFuzzer, options};
+        {{"size", {signature}}, {"not", signatures.at("not")}},
+        0,
+        vectorFuzzer,
+        options};
     EXPECT_THAT(
-        expressionFuzzer.supportedFunctions(), testing::ElementsAre("size"));
+        expressionFuzzer.supportedFunctions(),
+        testing::UnorderedElementsAre("size", "not"));
+    for (auto iteration = 0; iteration < 32; ++iteration) {
+      const auto expression =
+          expressionFuzzer.fuzzExpressions(outputType).expressions.front();
+      SCOPED_TRACE(expression->toString());
+      ASSERT_EQ(expression->inputs().size(), 2);
+      EXPECT_TRUE(expression->inputs()[1]->isConstantKind());
+    }
   }
 }
 
