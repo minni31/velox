@@ -350,30 +350,37 @@ TEST_F(SizeTest, maximumSize) {
   }
 }
 
-TEST_F(SizeTest, invalidLegacySizeOfNullIsDeferred) {
+TEST_F(SizeTest, invalidLegacySizeOfNull) {
   auto arrays = makeArrayVector<int32_t>(
       4, [](auto row) { return row; }, [](auto row) { return row; });
   auto flags = makeFlatVector<bool>({false, true, false, true});
   auto conditions = makeConstant(true, 4);
   auto data = makeRowVector({arrays, flags, conditions});
 
+  for (const std::string expression :
+       {"size(c0, c1)",
+        "try(size(c0, c1))",
+        "if(c2, 0::integer, size(c0, c1))"}) {
+    SCOPED_TRACE(expression);
+    VELOX_ASSERT_THROW(
+        evaluate(expression, data),
+        "Argument must be constant: size, position 2");
+  }
+
+  const std::string expression = "size(c0, null::boolean)";
   const std::string errorMessage =
       "legacySizeOfNull must be a non-null constant boolean: size";
-  for (const std::string expression :
-       {"size(c0, c1)", "size(c0, null::boolean)"}) {
-    SCOPED_TRACE(expression);
-    VELOX_ASSERT_THROW(evaluate(expression, data), errorMessage);
+  VELOX_ASSERT_THROW(evaluate(expression, data), errorMessage);
 
-    auto result =
-        evaluate<SimpleVector<int32_t>>("try(" + expression + ")", data);
-    facebook::velox::test::assertEqualVectors(
-        makeAllNullFlatVector<int32_t>(4), result);
+  auto result =
+      evaluate<SimpleVector<int32_t>>("try(" + expression + ")", data);
+  facebook::velox::test::assertEqualVectors(
+      makeAllNullFlatVector<int32_t>(4), result);
 
-    result = evaluate<SimpleVector<int32_t>>(
-        "if(c2, 0::integer, " + expression + ")", data);
-    facebook::velox::test::assertEqualVectors(
-        makeConstant<int32_t>(0, 4), result);
-  }
+  result = evaluate<SimpleVector<int32_t>>(
+      "if(c2, 0::integer, " + expression + ")", data);
+  facebook::velox::test::assertEqualVectors(
+      makeConstant<int32_t>(0, 4), result);
 }
 
 TEST_F(SizeTest, fuzzableSignatures) {
