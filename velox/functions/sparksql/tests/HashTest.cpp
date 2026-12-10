@@ -75,6 +75,28 @@ TEST_F(HashTest, string) {
   // String that has a length that is a multiple of four.
   EXPECT_EQ(hash<std::string>("12345678"), 2036199019);
   EXPECT_EQ(hash<std::string>(std::nullopt), 42);
+
+  const std::vector<std::pair<std::string, int32_t>> byteTailCases{
+      {"\x80", 775'851'899},
+      {"\xff", 1'398'487'324},
+      {"\xc3\xa9", 2'119'106'806},
+      {"\xe2\x82\xac", -1'809'688'618},
+      {"\xf0\x9f\x98\x80", 1'877'935'379},
+      {"abcd\x80", -1'487'112'900},
+      {"abcd\xc3\xa9", 1'633'936'390},
+      {"abcd\xe2\x82\xac", -2'082'997'815},
+      {std::string("\x80\0\xff", 3), -1'738'262'177},
+  };
+  for (const auto& [input, expected] : byteTailCases) {
+    SCOPED_TRACE(testing::PrintToString(input));
+    for (const std::string expression :
+         {"hash(c0)", "hash(cast(c0 as varbinary))"}) {
+      SCOPED_TRACE(expression);
+      EXPECT_EQ(
+          evaluateOnce<int32_t>(expression, std::optional<std::string>{input}),
+          expected);
+    }
+  }
 }
 
 TEST_F(HashTest, unalignedString) {
