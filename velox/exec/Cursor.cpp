@@ -19,6 +19,7 @@
 #include <folly/CancellationToken.h>
 #include <folly/OperationCancelled.h>
 #include <folly/Synchronized.h>
+#include <folly/executors/GlobalExecutor.h>
 #include <folly/executors/InlineExecutor.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <filesystem>
@@ -273,8 +274,6 @@ class TaskCursorBase : public TaskCursor {
     if (params.queryCtx) {
       queryCtx_ = params.queryCtx;
     } else {
-      // NOTE: the destructor of 'executor_' will wait for all the async task
-      // activities to finish on TaskCursor destruction.
       executor_ = executor;
       static std::atomic<uint64_t> cursorQueryId{0};
       queryCtx_ = core::QueryCtx::create(
@@ -340,7 +339,7 @@ class TaskCursorBase : public TaskCursor {
   std::function<std::string()> taskSpillDirectoryCb_;
   std::function<void(Task&)> beforeTaskStart_;
 
- private:
+  // Terminal notifications can retain this across inline cursor destruction.
   std::shared_ptr<folly::Executor> executor_;
 };
 
@@ -399,22 +398,15 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         },
         0,
         std::move(spillDiskOpts),
-        [queueHolder, taskId = taskId_](std::exception_ptr) {
-          // onError close the queue to unblock producers and consumers.
-          // moveNext will handle rethrowing the error once it's
-          // unblocked.
-          auto queue = queueHolder.lock();
-          if (queue == nullptr) {
-            LOG(ERROR) << "TaskQueue has been destroyed, taskId: " << taskId;
-            return;
-          }
-          queue->close();
-        },
+        /*onError=*/nullptr,
         params.onObserved,
         params.fixedPointOptions);
 
     queue_->setCancellationToken(task_->getCancellationToken());
 
+    auto executorReleaser = params.queryCtx
+        ? folly::Executor::KeepAlive<>{&folly::InlineExecutor::instance()}
+        : folly::getGlobalCPUExecutor();
     // An inline consumer waits for driver closure and thread exit in
     // moveNext(). Task owns this notification, which runs outside its mutex.
     task_->allDriversClosedFuture()
@@ -422,11 +414,22 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         .thenValue(
             [task = task_.get()](auto) { return task->taskCompletionFuture(); })
         .thenValue([queueHolder,
+                    executorHolder = std::weak_ptr(executor_),
+                    executorReleaser = std::move(executorReleaser),
                     cancellationToken = task_->getCancellationToken()](auto) {
           // Successful completion can leave output queued for the consumer.
           if (cancellationToken.isCancellationRequested()) {
             if (auto queue = queueHolder.lock()) {
+              // Wake consumers before handing off potentially self-joining
+              // executor destruction.
+              auto executor = executorHolder.lock();
               queue->close();
+              if (executor) {
+                executorReleaser->add(
+                    [executor = std::move(executor)]() mutable {
+                      executor.reset();
+                    });
+              }
             }
           }
         });
