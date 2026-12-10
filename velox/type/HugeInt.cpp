@@ -25,8 +25,6 @@ int128_t HugeInt::parse(const std::string& str) {
   bool negative = false;
   size_t idx = 0;
 
-  VELOX_CHECK(!str.empty(), "Empty string cannot be converted to int128_t.");
-
   for (; idx < str.length() && str.at(idx) == ' '; ++idx) {
   }
 
@@ -37,7 +35,7 @@ int128_t HugeInt::parse(const std::string& str) {
     negative = true;
   }
 
-  VELOX_CHECK_LT(idx, str.size(), "Input string contains no digits: {}", str);
+  VELOX_CHECK(idx < str.size(), "Input string contains no digits: {}", str);
 
   // Accumulate negatively because int128_t cannot represent the magnitude of
   // its minimum value.

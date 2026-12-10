@@ -99,16 +99,12 @@ TEST(HugeIntTest, parse) {
       "1A",
       "Invalid character A in the string.",
       "Invalid character {} in the string.");
-  testParseError(
-      "",
-      "Empty string cannot be converted to int128_t",
-      "Empty string cannot be converted to int128_t.");
-  for (const auto* input : {"-", "+", "   "}) {
+  for (const auto* input : {"", "-", "+", "   "}) {
     SCOPED_TRACE(input);
     testParseError(
         input,
         std::string{"Input string contains no digits: "} + input,
-        "({} vs. {}) Input string contains no digits: {}");
+        "Input string contains no digits: {}");
   }
   testParseError(
       "-170141183460469231731687303715884105729",
