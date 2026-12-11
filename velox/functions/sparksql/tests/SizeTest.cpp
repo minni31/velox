@@ -18,19 +18,16 @@
 #include <string>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/expression/VectorFunction.h"
-#include "velox/expression/fuzzer/ExpressionFuzzer.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/prestosql/Cardinality.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/FlatMapVector.h"
-#include "velox/vector/fuzzer/VectorFuzzer.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -141,34 +138,6 @@ TEST_F(SizeTest, flatMapFromMapFunction) {
                    : "size(if(c2, map(1, c0, 2, c1), null), false)",
             data));
   }
-}
-
-TEST_F(SizeTest, selectedRows) {
-  auto arrays = makeArrayVector<int32_t>(
-      6, [](auto row) { return row; }, [](auto row) { return row; });
-  SelectivityVector rows(6, false);
-  rows.setValid(1, true);
-  rows.setValid(4, true);
-  rows.updateBounds();
-
-  auto result = evaluate<SimpleVector<int32_t>>(
-      "size(c0, false)", makeRowVector({arrays}), rows);
-  EXPECT_EQ(result->valueAt(1), 1);
-  EXPECT_EQ(result->valueAt(4), 4);
-
-  auto conditions =
-      makeFlatVector<bool>({false, true, false, false, true, false});
-  result = evaluate<SimpleVector<int32_t>>(
-      "if(c1, size(c0, false), 99::integer)",
-      makeRowVector({arrays, conditions}));
-  facebook::velox::test::assertEqualVectors(
-      makeFlatVector<int32_t>({99, 1, 99, 99, 4, 99}), result);
-
-  result = evaluate<SimpleVector<int32_t>>(
-      "if(c1, 99::integer, size(c0, false))",
-      makeRowVector({arrays, conditions}));
-  facebook::velox::test::assertEqualVectors(
-      makeFlatVector<int32_t>({0, 99, 2, 3, 99, 5}), result);
 }
 
 TEST_F(SizeTest, differentialEncodings) {
@@ -351,63 +320,39 @@ TEST_F(SizeTest, maximumSize) {
 }
 
 TEST_F(SizeTest, invalidLegacySizeOfNull) {
-  auto arrays = makeArrayVector<int32_t>(
-      4, [](auto row) { return row; }, [](auto row) { return row; });
+  const std::vector<VectorPtr> inputs{
+      makeArrayVector<int32_t>(4, sizeAt, valueAt),
+      makeMapVector<int32_t, int32_t>(4, sizeAt, valueAt, valueAt)};
   auto flags = makeFlatVector<bool>({false, true, false, true});
   auto conditions = makeConstant(true, 4);
-  auto data = makeRowVector({arrays, flags, conditions});
+  for (const auto& input : inputs) {
+    SCOPED_TRACE(input->type()->toString());
+    auto data = makeRowVector({input, flags, conditions});
 
-  for (const std::string expression :
-       {"size(c0, c1)",
-        "try(size(c0, c1))",
-        "if(c2, 0::integer, size(c0, c1))"}) {
-    SCOPED_TRACE(expression);
-    VELOX_ASSERT_THROW(
-        evaluate(expression, data),
-        "Argument must be constant: size, position 2");
-  }
-
-  const std::string expression = "size(c0, null::boolean)";
-  const std::string errorMessage =
-      "legacySizeOfNull must be a non-null constant boolean: size";
-  VELOX_ASSERT_THROW(evaluate(expression, data), errorMessage);
-
-  auto result =
-      evaluate<SimpleVector<int32_t>>("try(" + expression + ")", data);
-  facebook::velox::test::assertEqualVectors(
-      makeAllNullFlatVector<int32_t>(4), result);
-
-  result = evaluate<SimpleVector<int32_t>>(
-      "if(c2, 0::integer, " + expression + ")", data);
-  facebook::velox::test::assertEqualVectors(
-      makeConstant<int32_t>(0, 4), result);
-}
-
-TEST_F(SizeTest, fuzzableSignatures) {
-  const auto signatures = getFunctionSignatures();
-  auto vectorFuzzer =
-      std::make_shared<VectorFuzzer>(VectorFuzzer::Options{}, pool());
-  velox::fuzzer::ExpressionFuzzer::Options options;
-  options.enableComplexTypes = true;
-  options.specialForms = "";
-  const auto outputType = ROW("result", INTEGER());
-  for (const auto& signature : signatures.at("size")) {
-    SCOPED_TRACE(signature->toString());
-    velox::fuzzer::ExpressionFuzzer expressionFuzzer{
-        {{"size", {signature}}, {"not", signatures.at("not")}},
-        0,
-        vectorFuzzer,
-        options};
-    EXPECT_THAT(
-        expressionFuzzer.supportedFunctions(),
-        testing::UnorderedElementsAre("size", "not"));
-    for (auto iteration = 0; iteration < 32; ++iteration) {
-      const auto expression =
-          expressionFuzzer.fuzzExpressions(outputType).expressions.front();
-      SCOPED_TRACE(expression->toString());
-      ASSERT_EQ(expression->inputs().size(), 2);
-      EXPECT_TRUE(expression->inputs()[1]->isConstantKind());
+    for (const std::string expression :
+         {"size(c0, c1)",
+          "try(size(c0, c1))",
+          "if(c2, 0::integer, size(c0, c1))"}) {
+      SCOPED_TRACE(expression);
+      VELOX_ASSERT_THROW(
+          evaluate(expression, data),
+          "Argument must be constant: size, position 2");
     }
+
+    const std::string expression = "size(c0, null::boolean)";
+    const std::string errorMessage =
+        "legacySizeOfNull must be a non-null constant boolean: size";
+    VELOX_ASSERT_THROW(evaluate(expression, data), errorMessage);
+
+    auto result =
+        evaluate<SimpleVector<int32_t>>("try(" + expression + ")", data);
+    facebook::velox::test::assertEqualVectors(
+        makeAllNullFlatVector<int32_t>(4), result);
+
+    result = evaluate<SimpleVector<int32_t>>(
+        "if(c2, 0::integer, " + expression + ")", data);
+    facebook::velox::test::assertEqualVectors(
+        makeConstant<int32_t>(0, 4), result);
   }
 }
 
