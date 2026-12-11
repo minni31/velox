@@ -1066,7 +1066,9 @@ std::optional<Variant> tryParseCanonicalLiteral(
 std::optional<Variant> tryParseCanonicalLiteral(
     const TypePtr& type,
     std::string_view text) {
-  if (type->isDecimal()) {
+  // Logical types can share physical kinds but require their own casts.
+  if (!type->isIntegral() && type != BOOLEAN() && type != REAL() &&
+      type != DOUBLE()) {
     return std::nullopt;
   }
   switch (type->kind()) {

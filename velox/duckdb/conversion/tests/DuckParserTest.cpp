@@ -228,6 +228,7 @@ TEST(DuckParserTest, aggregateTypedLiterals) {
 }
 
 TEST(DuckParserTest, aggregateAndWindowCastsRemainExpressions) {
+  registerTimestampWithTimeZoneType();
   const ParseOptions options;
   for (const auto* expression : {
            "CAST('+1' AS INTEGER)",
@@ -248,6 +249,7 @@ TEST(DuckParserTest, aggregateAndWindowCastsRemainExpressions) {
            "CAST('1e9999' AS DOUBLE)",
            "CAST('TRUE' AS BOOLEAN)",
            "CAST('2020-01-01' AS TIMESTAMP)",
+           "CAST('0' AS TIMESTAMP WITH TIME ZONE)",
            "CAST('125' AS DECIMAL(5, 2))",
            "CAST(c0 AS INTEGER)",
            "TRY_CAST('4' AS INTEGER)",
