@@ -94,11 +94,11 @@ void initializeStringVector(
   std::vector<BufferPtr> buffers;
   folly::F14FastSet<const BaseVector*> sources;
   for (const auto& range : ranges) {
-    auto* vec = range.vector;
+    auto* sourceVector = range.vector;
     size += range.size;
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    auto flatVector =
-        dynamic_cast<const FlatVector<StringView>*>(vec->wrappedVector());
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    auto flatVector = dynamic_cast<const FlatVector<StringView>*>(
+        sourceVector->wrappedVector());
     if (flatVector) {
       if (sources.insert(flatVector).second) {
         for (const auto& buffer : flatVector->stringBuffers()) {
@@ -107,7 +107,7 @@ void initializeStringVector(
       }
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
@@ -133,14 +133,14 @@ void initializeScalarVector(
   vector_size_t size = 0;
   bool hasNulls = false;
   for (const auto& range : ranges) {
-    auto* vec = range.vector;
-    if (!dynamic_cast<const FlatVector<NativeType>*>(vec)) {
+    auto* sourceVector = range.vector;
+    if (!dynamic_cast<const FlatVector<NativeType>*>(sourceVector)) {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
     size += range.size;
-    hasNulls = hasNulls || vec->mayHaveNulls();
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
   }
   initializeFlatVector<NativeType>(vector, pool, type, size, hasNulls);
 }
@@ -215,15 +215,15 @@ void initializeVectorImpl<TypeKind::ARRAY>(
   bool hasNulls = false;
   std::vector<VectorRange> elements;
   for (const auto& range : ranges) {
-    auto* vec = range.vector;
+    auto* sourceVector = range.vector;
     size += range.size;
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    if (auto array = dynamic_cast<const ArrayVector*>(vec)) {
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    if (auto array = dynamic_cast<const ArrayVector*>(sourceVector)) {
       addChildRanges(
           elements, array->elements().get(), *array, range.offset, range.size);
     } else if (
-        auto dict =
-            dynamic_cast<const DictionaryVector<velox::ComplexType>*>(vec)) {
+        auto dict = dynamic_cast<const DictionaryVector<velox::ComplexType>*>(
+            sourceVector)) {
       auto array = dict->wrappedVector()->as<ArrayVector>();
       for (auto i = range.offset; i < range.offset + range.size; ++i) {
         if (dict->isNullAt(i)) {
@@ -238,7 +238,7 @@ void initializeVectorImpl<TypeKind::ARRAY>(
       }
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
@@ -288,17 +288,17 @@ void initializeMapVectorImpl(
   std::vector<VectorRange> keys;
   std::vector<VectorRange> values;
   for (const auto& range : ranges) {
-    auto* vec = range.vector;
+    auto* sourceVector = range.vector;
     size += range.size;
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    if (auto map = dynamic_cast<const MapVector*>(vec)) {
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    if (auto map = dynamic_cast<const MapVector*>(sourceVector)) {
       addChildRanges(
           keys, map->mapKeys().get(), *map, range.offset, range.size);
       addChildRanges(
           values, map->mapValues().get(), *map, range.offset, range.size);
     } else {
       DWIO_ENSURE(
-          vec->isConstantEncoding() && vec->mayHaveNulls(),
+          sourceVector->isConstantEncoding() && sourceVector->mayHaveNulls(),
           "Unsupported encoding");
     }
   }
@@ -369,10 +369,10 @@ void initializeVectorImpl<TypeKind::ROW>(
   auto& rowType = type->asRow();
   std::vector<std::vector<VectorRange>> fields{rowType.size()};
   for (const auto& range : ranges) {
-    auto* vec = range.vector;
+    auto* sourceVector = range.vector;
     size += range.size;
-    hasNulls = hasNulls || vec->mayHaveNulls();
-    auto& row = dynamic_cast<const RowVector&>(*vec);
+    hasNulls = hasNulls || sourceVector->mayHaveNulls();
+    auto& row = dynamic_cast<const RowVector&>(*sourceVector);
     for (size_t col = 0; col < rowType.size(); ++col) {
       fields.at(col).push_back(
           {row.childAt(col).get(), range.offset, range.size});
