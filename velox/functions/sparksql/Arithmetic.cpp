@@ -18,63 +18,50 @@
 
 #include <fast_float/fast_float.h>
 #include <fmt/format.h>
-#include <algorithm>
 #include <array>
+
+#include "velox/functions/sparksql/JavaFloatingDecimal.h"
 
 namespace facebook::velox::functions::sparksql::detail {
 
-double roundLargeScale(double value, int32_t scale) {
+double roundJavaDecimal(double value, int32_t scale) {
   const double magnitude = std::abs(value);
-  if (scale < -308 || magnitude == 0) {
+  if (magnitude == 0) {
     return 0;
   }
-  // At this magnitude, even the spacing toward zero exceeds 10^-309.
-  constexpr double kIdentityThreshold = std::numeric_limits<double>::min() /
-      std::numeric_limits<double>::epsilon();
-  if (scale >= 324 || (scale > 308 && magnitude >= kIdentityThreshold)) {
+
+  const auto decimal = toJavaDecimalDigits(magnitude);
+  const int64_t retained =
+      static_cast<int64_t>(decimal.decimalExponent) + scale;
+  if (retained >= decimal.size) {
     return value;
   }
-
-  // The longest output is "0." followed by 323 fractional digits. Negative
-  // scales need at most 309 integral digits and a leading carry digit.
-  std::array<char, 326> buffer;
-  char* end;
-  if (scale < 0) {
-    if (magnitude < 1e22) {
-      return 0;
-    }
-
-    // Every remaining input is an exact integer. Fixed formatting preserves
-    // all its digits, unlike shortest-round-trip or Java decimal formatting.
-    buffer[0] = '0';
-    auto* digits = buffer.data() + 1;
-    end = fmt::format_to(digits, "{:.0f}", magnitude);
-    const auto retained = end - digits + scale;
-    if (retained < 0) {
-      return 0;
-    }
-    if (digits[retained] >= '5') {
-      auto* position = digits + retained - 1;
-      while (*position == '9') {
-        *position-- = '0';
-      }
-      ++*position;
-    }
-    std::fill(digits + retained, end, '0');
-  } else {
-    // The remaining tiny values cannot be exact decimal halfway values at
-    // these scales, so HALF_EVEN formatting also gives the HALF_UP result.
-    end = fmt::format_to(buffer.data(), "{:.{}f}", magnitude, scale);
+  if (retained < 0) {
+    return 0;
   }
 
+  // Java's conversion produces at most 19 digits, so the retained prefix and
+  // a possible carry fit in uint64_t.
+  uint64_t coefficient{0};
+  for (int i = 0; i < retained; ++i) {
+    coefficient = coefficient * 10 + (decimal.digits[i] - '0');
+  }
+  if (decimal.digits[retained] >= '5') {
+    ++coefficient;
+  }
+
+  std::array<char, 32> buffer;
+  const auto* end = fmt::format_to(
+      buffer.data(), "{}e{}", coefficient, -static_cast<int64_t>(scale));
   double rounded;
   const auto [parsedEnd, error] =
       fast_float::from_chars(buffer.data(), end, rounded);
   VELOX_CHECK_EQ(parsedEnd - buffer.data(), end - buffer.data());
-  // A rounded multiple such as 2e308 legitimately overflows to infinity.
+  // Rounded decimal values can legitimately overflow or underflow DOUBLE.
   VELOX_CHECK(
       error == std::errc{} ||
-          (error == std::errc::result_out_of_range && std::isinf(rounded)),
+          (error == std::errc::result_out_of_range &&
+           (std::isinf(rounded) || rounded == 0)),
       "Failed to parse rounded floating-point value: {}",
       static_cast<int>(error));
   return std::copysign(rounded, value);

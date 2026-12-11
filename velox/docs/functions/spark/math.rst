@@ -485,6 +485,12 @@ Mathematical Functions
     raises an error when ``spark.ansi_enabled`` is true; otherwise the result
     wraps to the input type's two's-complement representation.
 
+    Floating-point inputs use DOUBLE working precision and HALF_UP rounding of
+    the decimal representation produced by Java 11/17 ``Double.toString``,
+    equivalent to ``BigDecimal.valueOf(x).setScale(d, HALF_UP).doubleValue()``.
+    For example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.58``, and
+    ``round(cast(2.5e23 as DOUBLE), -23)`` returns ``3e23``.
+
     Floating-point zero results are positive zero. NaN and infinity are returned
     unchanged. Negative ``d`` rounds to a multiple of ``10^(-d)``; the result
     can be infinite if the rounded value exceeds the input type's range.
@@ -495,11 +501,10 @@ Mathematical Functions
     and ``round(cast(4.9e-324 as DOUBLE), 323)`` returns zero. DOUBLE inputs
     are unchanged for ``d >= 324``.
 
-    Floating-point results can differ from Spark near decimal halfway values.
-    For example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.57`` in Velox and
-    ``0.58`` in Spark. Likewise, ``round(cast(5e22 as DOUBLE), -23)`` returns
-    zero in Velox and ``1e23`` in Spark because the DOUBLE value is slightly
-    below the decimal halfway value.
+    Results can differ from Spark running on newer JDKs whose decimal formatting
+    changed. For example, ``round(cast(5e22 as DOUBLE), -23)`` returns zero using
+    Java 11/17's ``4.9999999999999996E22`` representation, while Spark on Java 21
+    returns ``1e23`` using ``5.0E22``.
 
     Integral inputs accept every INTEGER scale, including a scale column.
     Column scales are a native extension: Spark 4.1 requires a foldable scale

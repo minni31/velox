@@ -52,16 +52,15 @@ class RoundTest : public SparkFunctionBaseTest,
   template <typename T>
   void checkFloatingPointRows(
       const std::vector<std::tuple<T, int32_t, T>>& rows) {
-    auto result = evaluate(
-        "round(c0, c1)",
-        makeRowVector(
-            {makeFlatVector<T, 0>(rows), makeFlatVector<int32_t, 1>(rows)}));
-    const auto* values = result->template as<SimpleVector<T>>();
-    for (vector_size_t i = 0; i < values->size(); ++i) {
-      const auto& [value, scale, expected] = rows[i];
+    auto input = makeRowVector(
+        {makeFlatVector<T, 0>(rows), makeFlatVector<int32_t, 1>(rows)});
+    auto expectedValues = makeFlatVector<T, 2>(rows);
+    assertEqualVectors(expectedValues, evaluate("round(c0, c1)", input));
+    assertEqualVectors(
+        expectedValues,
+        evaluateSimplified<SimpleVector<T>>("round(c0, c1)", input));
+    for (const auto& [value, scale, expected] : rows) {
       SCOPED_TRACE(fmt::format("value {}, scale {}", value, scale));
-      // Vector comparisons allow an epsilon, which hides one-ULP regressions.
-      EXPECT_EQ(values->valueAt(i), expected);
       EXPECT_EQ(
           (evaluateOnce<T, T>(
               fmt::format("round(c0, cast({} as integer))", scale), value)),
@@ -233,6 +232,21 @@ TEST_P(RoundTest, floatingPointScales) {
 
   const auto maximum = std::numeric_limits<double>::max();
   checkFloatingPointRows<double>({
+      {0.575, 2, 0.58},
+      {-0.575, 2, -0.58},
+      {std::nextafter(0.575, 0.0), 2, 0.57},
+      {std::nextafter(-0.575, 0.0), 2, -0.57},
+      {-2.0392727294863864, 15, -2.039272729486386},
+      {2.0392727294863864, 15, 2.039272729486386},
+      {2.5749999999999997e21, -19, 2.57e21},
+      {-2.5749999999999997e21, -19, -2.57e21},
+      {1.26e-24, 24, 1e-24},
+      {-1.26e-24, 24, -1e-24},
+      {1.26e-50, 50, 1e-50},
+      {-1.26e-50, 50, -1e-50},
+      {1.26e-22, 22, 1e-22},
+      {1.26e-23, 23, 1e-23},
+      {1.26e-308, 308, 1e-308},
       {std::nextafter(25.0, 0.0), -1, 20.0},
       {std::nextafter(-25.0, 0.0), -1, -20.0},
       {std::nextafter(0x1p56, 0.0), -1, std::nextafter(0x1p56, 0.0)},
@@ -257,6 +271,7 @@ TEST_P(RoundTest, floatingPointCoarseScales) {
       {std::nextafter(4.5e201, 0.0), -201, 4.0e201},
       {4.5e201, -201, 5.0e201},
       {std::nextafter(4.5e201, INFINITY), -201, 5.0e201},
+      {2.5e23, -23, 3e23},
       {5e22, -23, 0.0},
       {std::nextafter(5e22, INFINITY), -23, 1e23},
       {1e23, -23, 1e23},
@@ -333,7 +348,10 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
       {2.5e-309, 309, 3.0e-309},
       {-2.5e-309, 309, -3.0e-309},
       {std::numeric_limits<double>::denorm_min(), 323, 0.0},
-      {5 * std::numeric_limits<double>::denorm_min(), 323, 2e-323},
+      {1.5e-323, 323, 2e-323},
+      {-1.5e-323, 323, -2e-323},
+      {5 * std::numeric_limits<double>::denorm_min(), 323, 3e-323},
+      {-5 * std::numeric_limits<double>::denorm_min(), 323, -3e-323},
       {std::numeric_limits<double>::denorm_min(),
        324,
        std::numeric_limits<double>::denorm_min()},
