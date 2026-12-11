@@ -132,6 +132,18 @@ class EncodeBenchmark : public ExpressionBenchmarkBuilder {
         const std::string sample =
             charsetName == "ISO-8859-1" ? "\xC3\xA9" : "\xF0\x9F\x98\x80";
         addNonAsciiWorkloads("non_ascii_long", sample, 256);
+        std::string dense;
+        for (size_t i = 0; i < 256 / sample.size(); ++i) {
+          dense += sample;
+        }
+        addWorkload("non_ascii_dense", {dense});
+        if (!singleByte) {
+          dense.clear();
+          for (size_t i = 0; i < 85; ++i) {
+            dense += "\xE2\x82\xAC";
+          }
+          addWorkload("bmp_dense", {dense});
+        }
       }
       if (charsetName == "UTF-8" || charsetName == "UTF-32") {
         for (const size_t length : {11, 12, 13, 63, 64, 65}) {
@@ -142,6 +154,9 @@ class EncodeBenchmark : public ExpressionBenchmarkBuilder {
       }
       if (replaceUnmappable || !singleByte) {
         addWorkload("malformed_utf8", {"A\xFF", "\xC3"});
+        if (!legacyCharsets) {
+          addWorkload("malformed_utf8_dense", {std::string(256, '\xFF')});
+        }
         if (charsetName == "UTF-8" || charsetName == "UTF-32") {
           for (const size_t length : {11, 12, 13, 63, 64, 65}) {
             addNonAsciiWorkloads(

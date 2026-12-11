@@ -565,6 +565,24 @@ TEST_F(EncodeTest, iso8859) {
   EXPECT_EQ(encode("abc", "iso-8859-1"), "abc");
   EXPECT_THAT(encodeBytes("\xC3\xA9", "ISO-8859-1"), ElementsAre(0xE9));
   EXPECT_THAT(encodeBytes("\xC3\xBF", "ISO-8859-1"), ElementsAre(0xFF));
+
+  for (const bool replaceUnmappable : {false, true}) {
+    SCOPED_TRACE(replaceUnmappable);
+    setLegacyCodingErrorAction(replaceUnmappable);
+    for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
+      SCOPED_TRACE(length);
+      const std::string ascii(length, 'A');
+      const auto input =
+          ascii + "\xC3\xA9" + std::string("\0B", 2) + "\xC3\xBF" + ascii;
+      const auto expected =
+          ascii + "\xE9" + std::string("\0B", 2) + "\xFF" + ascii;
+      EXPECT_EQ(encode(input, "ISO-8859-1"), expected);
+      EXPECT_EQ(
+          evaluateOnce<std::string>(
+              "encode(c0, 'ISO-8859-1')", std::optional<std::string>(input)),
+          expected);
+    }
+  }
 }
 
 TEST_F(EncodeTest, utf16AndUtf32) {
@@ -811,6 +829,26 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
           golden.charset);
       for (const size_t length : {11, 12, 13, 31, 32, 63, 64, 65}) {
         SCOPED_TRACE(length);
+        std::string denseReplacement;
+        for (size_t i = 0; i < length; ++i) {
+          denseReplacement += golden.replacement;
+        }
+        const std::string denseMalformed(length, '\xFF');
+        if (golden.singleByte && !replaceUnmappable) {
+          VELOX_ASSERT_USER_THROW(
+              encode(denseMalformed, golden.charset), errorMessage);
+          VELOX_ASSERT_USER_THROW(
+              evaluateOnce<std::string>(
+                  expression, std::optional<std::string>(denseMalformed)),
+              errorMessage);
+        } else {
+          const auto expected = golden.bom + denseReplacement;
+          EXPECT_EQ(encode(denseMalformed, golden.charset), expected);
+          EXPECT_EQ(
+              evaluateOnce<std::string>(
+                  expression, std::optional<std::string>(denseMalformed)),
+              expected);
+        }
         for (const auto& [bytes, numReplacements] : malformed) {
           SCOPED_TRACE(::testing::PrintToString(toBytes(bytes)));
           const auto numAscii = length - bytes.size();

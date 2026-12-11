@@ -142,11 +142,6 @@ size_t decodeCodePointWithAsciiFastPath(
   return decodeCodePoint(input, inputSize, position, codePoint);
 }
 
-// Keep SIMD stack alignment out of the scalar conversion paths.
-FOLLY_NOINLINE bool isAsciiRange(const char* input, size_t size) {
-  return stringCore::isAscii(input, size);
-}
-
 bool isAscii(const StringView& input) {
   if (input.empty()) {
     return true;
@@ -162,42 +157,7 @@ bool isAscii(const StringView& input) {
     }
     return true;
   }
-  return isAsciiRange(input.data(), input.size());
-}
-
-FOLLY_NOINLINE bool isValidUtf8(const StringView& input) {
-  return simdjson::validate_utf8(input.data(), input.size());
-}
-
-template <bool asciiFastPath>
-size_t countCodePoints(const StringView& input) {
-  size_t count{0};
-  size_t position{0};
-  while (position < input.size()) {
-    char32_t codePoint;
-    if constexpr (asciiFastPath) {
-      position += decodeCodePointWithAsciiFastPath(
-          input.data(), input.size(), position, codePoint);
-    } else {
-      position +=
-          decodeCodePoint(input.data(), input.size(), position, codePoint);
-    }
-    ++count;
-  }
-  return count;
-}
-
-size_t utf8Length(char32_t codePoint) {
-  if (codePoint <= 0x7F) {
-    return 1;
-  }
-  if (codePoint <= 0x7FF) {
-    return 2;
-  }
-  if (codePoint <= 0xFFFF) {
-    return 3;
-  }
-  return 4;
+  return stringCore::isAscii(input.data(), input.size());
 }
 
 size_t writeUtf8(char32_t codePoint, char* output) {
@@ -258,22 +218,14 @@ Status unmappableCharacter(const StringView& charset) {
 }
 
 Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
-  if ((input.isInline() && isAscii(input)) || isValidUtf8(input)) {
+  if ((input.isInline() && isAscii(input)) ||
+      simdjson::validate_utf8(input.data(), input.size())) {
     result.setNoCopy(input);
     return Status::OK();
   }
-  size_t outputSize{0};
+  // Each malformed byte can expand to a three-byte replacement character.
+  result.reserve(input.size() * 3);
   size_t position{0};
-  while (position < input.size()) {
-    char32_t codePoint;
-    const auto bytesConsumed = decodeCodePointWithAsciiFastPath(
-        input.data(), input.size(), position, codePoint);
-    outputSize += utf8Length(codePoint);
-    position += bytesConsumed;
-  }
-
-  result.resize(outputSize);
-  position = 0;
   size_t outputPosition{0};
   while (position < input.size()) {
     char32_t codePoint;
@@ -282,6 +234,7 @@ Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
     outputPosition += writeUtf8(codePoint, result.data() + outputPosition);
     position += bytesConsumed;
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
@@ -394,36 +347,14 @@ Status encodeUtf16(exec::StringWriter& result, const StringView& input) {
     result.resize(0);
     return Status::OK();
   }
-  const bool ascii = isAscii(input);
-  size_t outputSize{includeBom ? 2u : 0u};
-  if (ascii) {
-    outputSize += input.size() * 2;
-  } else {
-    size_t position{0};
-    while (position < input.size()) {
-      char32_t codePoint;
-      position += decodeCodePointWithAsciiFastPath(
-          input.data(), input.size(), position, codePoint);
-      outputSize += codePoint <= 0xFFFF ? 2 : 4;
-    }
-  }
-  result.resize(outputSize);
+  // ASCII and malformed bytes require at most one UTF-16 unit per input byte.
+  result.reserve(input.size() * 2 + (includeBom ? 2 : 0));
   size_t outputPosition{0};
   if (includeBom) {
     result.data()[outputPosition++] =
         static_cast<char>(bigEndian ? 0xFE : 0xFF);
     result.data()[outputPosition++] =
         static_cast<char>(bigEndian ? 0xFF : 0xFE);
-  }
-  if (ascii) {
-    for (size_t i = 0; i < input.size(); ++i) {
-      writeUtf16(
-          static_cast<uint8_t>(input.data()[i]),
-          result.data() + outputPosition,
-          bigEndian);
-      outputPosition += 2;
-    }
-    return Status::OK();
   }
   size_t inputPosition{0};
   while (inputPosition < input.size()) {
@@ -433,6 +364,7 @@ Status encodeUtf16(exec::StringWriter& result, const StringView& input) {
     outputPosition +=
         writeUtf16(codePoint, result.data() + outputPosition, bigEndian);
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
@@ -440,35 +372,17 @@ Status encodeUtf32(
     exec::StringWriter& result,
     const StringView& input,
     bool bigEndian) {
-  if (isAscii(input)) {
-    result.resize(input.size() * 4);
-    for (size_t i = 0; i < input.size(); ++i) {
-      writeUtf32(
-          static_cast<uint8_t>(input.data()[i]),
-          result.data() + i * 4,
-          bigEndian);
-    }
-    return Status::OK();
-  }
-  size_t numCodePoints{0};
-  constexpr size_t kMinByteCountSize{64};
-  if (input.size() >= kMinByteCountSize && isValidUtf8(input)) {
-    numCodePoints = stringCore::lengthUnicode(input.data(), input.size());
-  } else if (static_cast<uint8_t>(input.data()[0]) < 0x80) {
-    numCodePoints = countCodePoints<true>(input);
-  } else {
-    numCodePoints = countCodePoints<false>(input);
-  }
-  result.resize(numCodePoints * 4);
+  result.reserve(input.size() * 4);
   size_t inputPosition{0};
   size_t outputPosition{0};
   while (inputPosition < input.size()) {
     char32_t codePoint;
-    inputPosition +=
-        decodeCodePoint(input.data(), input.size(), inputPosition, codePoint);
+    inputPosition += decodeCodePointWithAsciiFastPath(
+        input.data(), input.size(), inputPosition, codePoint);
     writeUtf32(codePoint, result.data() + outputPosition, bigEndian);
     outputPosition += 4;
   }
+  result.resize(outputPosition);
   return Status::OK();
 }
 
