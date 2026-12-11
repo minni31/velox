@@ -182,6 +182,8 @@ void addVectorRange(
   }
 }
 
+// Collects child ranges for capacity and buffer ownership, using the whole
+// child when all parent rows are included.
 template <typename T>
 void addChildRanges(
     std::vector<VectorRange>& ranges,

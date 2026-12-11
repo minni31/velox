@@ -151,8 +151,37 @@ TEST_F(FlatMapCopyTest, dictionaryArrayNulls) {
   }
 }
 
+TEST_F(FlatMapCopyTest, nullConstantArrays) {
+  auto prefix = makeArrayVectorFromJson<int64_t>({"[10, null]"});
+  const auto& type = prefix->type();
+  auto source = BaseVector::createNullConstant(type, 4, pool());
+  auto suffix = makeArrayVectorFromJson<int64_t>({"[]", "[42]"});
+  VectorPtr result;
+  initializeVector(
+      result, type, *pool(), {prefix.get(), source.get(), suffix.get()});
+
+  copyOne(type, *result, 0, *source, 0);
+  copyOne(type, *result, 1, *prefix, 0);
+  copyOne(type, *result, 2, *source, 1);
+  copy(type, *result, 3, *source, 2, 2);
+  copy(type, *result, 5, *suffix, 0, 2);
+
+  velox::test::assertEqualVectors(
+      makeArrayVectorFromJson<int64_t>({
+          "null",
+          "[10, null]",
+          "null",
+          "null",
+          "null",
+          "[]",
+          "[42]",
+      }),
+      result);
+  result->validate();
+}
+
 TEST_F(FlatMapCopyTest, dictionaryArrayElementCapacity) {
-  constexpr vector_size_t kArraySize = 64;
+  static constexpr vector_size_t kArraySize = 64;
   auto alphabet = makeArrayVector<int64_t>(
       1, [](auto) { return kArraySize; }, [](auto index) { return index; });
   auto source = BaseVector::wrapInDictionary(
