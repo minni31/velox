@@ -25,8 +25,6 @@
 #include <string_view>
 #include <utility>
 
-#include <simdjson.h>
-
 #include <folly/Portability.h>
 #include <folly/Range.h>
 
@@ -34,6 +32,7 @@
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringCore.h"
+#include "velox/functions/prestosql/json/SIMDJsonWrapper.h"
 #include "velox/functions/sparksql/EncodeCharsets.h"
 
 namespace facebook::velox::functions::sparksql::detail {
