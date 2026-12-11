@@ -19,9 +19,9 @@
 
 #include <unordered_map>
 
-#include "velox/functions/Macros.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/benchmarks/FunctionBenchmarkBase.h"
+#include "velox/functions/prestosql/Cardinality.h"
 #include "velox/functions/sparksql/registration/Register.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/vector/FlatMapVector.h"
@@ -32,47 +32,19 @@ using namespace facebook::velox::exec;
 
 namespace {
 
-template <typename TExecParams>
-struct SimpleSize {
-  VELOX_DEFINE_FUNCTION_TYPES(TExecParams);
-
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE void initialize(
-      const std::vector<TypePtr>& /*inputTypes*/,
-      const core::QueryConfig& /*config*/,
-      const TInput* /*input*/,
-      const bool* legacySizeOfNull) {
-    VELOX_CHECK_NOT_NULL(legacySizeOfNull);
-    legacySizeOfNull_ = *legacySizeOfNull;
-  }
-
-  template <typename TInput>
-  FOLLY_ALWAYS_INLINE bool callNullable(
-      int32_t& out,
-      const TInput* input,
-      const bool* /*legacySizeOfNull*/) {
-    if (input == nullptr) {
-      if (legacySizeOfNull_) {
-        out = -1;
-        return true;
-      }
-      return false;
-    }
-    out = input->size();
-    return true;
-  }
-
- private:
-  bool legacySizeOfNull_;
-};
-
 class SizeBenchmark : public functions::test::FunctionBenchmarkBase {
  public:
   SizeBenchmark() {
     parse::registerTypeResolver();
     functions::sparksql::registerFunctions("");
-    registerFunction<SimpleSize, int32_t, Array<Any>, bool>({"size_simple"});
-    registerFunction<SimpleSize, int32_t, Map<Any, Any>, bool>({"size_simple"});
+    registerFunction<
+        functions::CardinalityFunction,
+        int32_t,
+        Array<Generic<T1>>>({"size_reference"});
+    registerFunction<
+        functions::CardinalityFunction,
+        int32_t,
+        Map<Generic<T1>, Generic<T2>>>({"size_reference"});
 
     const auto sizeAt = [](vector_size_t row) { return 1 + row % 7; };
     const auto valueAt = [](vector_size_t row) { return row; };
@@ -118,7 +90,7 @@ class SizeBenchmark : public functions::test::FunctionBenchmarkBase {
 
     for (const auto legacy : {false, true}) {
       for (const auto& [name, data] : data_) {
-        // The simple MAP reader requires MapVector, not FlatMapVector.
+        // The cardinality oracle reads ordinary MAP vectors.
         verify(
             data, name == "flatMap" ? data_.at("nullableMap") : data, legacy);
       }
@@ -127,14 +99,13 @@ class SizeBenchmark : public functions::test::FunctionBenchmarkBase {
 
   void run(
       size_t iterations,
-      const std::string& function,
       const std::string& dataName,
       bool legacySizeOfNull,
       bool sparse) {
     folly::BenchmarkSuspender suspender;
     const auto& data = data_.at(dataName);
     auto expression = compileExpression(
-        function + (legacySizeOfNull ? "(c0, true)" : "(c0, false)"),
+        legacySizeOfNull ? "size(c0, true)" : "size(c0, false)",
         asRowType(data->type()));
     SelectivityVector rows(data->size(), !sparse);
     if (sparse) {
@@ -167,8 +138,10 @@ class SizeBenchmark : public functions::test::FunctionBenchmarkBase {
       const RowVectorPtr& referenceData,
       bool legacySizeOfNull) {
     const auto arguments = legacySizeOfNull ? "(c0, true)" : "(c0, false)";
-    auto baseline =
-        evaluate("size_simple" + std::string(arguments), referenceData);
+    auto baseline = evaluate(
+        legacySizeOfNull ? "coalesce(size_reference(c0), cast('-1' as integer))"
+                         : "size_reference(c0)",
+        referenceData);
     auto candidate = evaluate("size" + std::string(arguments), data);
     facebook::velox::test::assertEqualVectors(baseline, candidate);
     VELOX_CHECK(
@@ -182,144 +155,80 @@ class SizeBenchmark : public functions::test::FunctionBenchmarkBase {
 
 std::unique_ptr<SizeBenchmark> benchmark;
 
-void simpleSize(
+void collectionSize(
     size_t iterations,
     const std::string& dataName,
     bool legacy,
     bool sparse) {
-  benchmark->run(iterations, "size_simple", dataName, legacy, sparse);
+  benchmark->run(iterations, dataName, legacy, sparse);
 }
 
-void vectorSize(
-    size_t iterations,
-    const std::string& dataName,
-    bool legacy,
-    bool sparse) {
-  benchmark->run(iterations, "size", dataName, legacy, sparse);
-}
-
-BENCHMARK_NAMED_PARAM(simpleSize, flatArray, "flatArray", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    flatArray,
-    "flatArray",
-    false,
-    false);
-BENCHMARK_NAMED_PARAM(simpleSize, nullableArray, "nullableArray", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+BENCHMARK_NAMED_PARAM(collectionSize, flatArray, "flatArray", false, false);
+BENCHMARK_NAMED_PARAM(
+    collectionSize,
     nullableArray,
     "nullableArray",
     false,
     false);
 BENCHMARK_NAMED_PARAM(
-    simpleSize,
-    nullableArrayLegacy,
-    "nullableArray",
-    true,
-    false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+    collectionSize,
     nullableArrayLegacy,
     "nullableArray",
     true,
     false);
 BENCHMARK_NAMED_PARAM(
-    simpleSize,
-    dictionaryArray,
-    "dictionaryArray",
-    false,
-    false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+    collectionSize,
     dictionaryArray,
     "dictionaryArray",
     false,
     false);
 BENCHMARK_NAMED_PARAM(
-    simpleSize,
+    collectionSize,
     dictionaryArrayLegacy,
     "dictionaryArray",
     true,
     false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    dictionaryArrayLegacy,
-    "dictionaryArray",
-    true,
-    false);
-BENCHMARK_NAMED_PARAM(simpleSize, constantArray, "constantArray", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+BENCHMARK_NAMED_PARAM(
+    collectionSize,
     constantArray,
     "constantArray",
     false,
     false);
-BENCHMARK_NAMED_PARAM(simpleSize, sparseArray, "nullableArray", false, true);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+BENCHMARK_NAMED_PARAM(
+    collectionSize,
     sparseArray,
     "nullableArray",
     false,
     true);
-BENCHMARK_NAMED_PARAM(simpleSize, map, "map", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(vectorSize, map, "map", false, false);
-BENCHMARK_NAMED_PARAM(simpleSize, nullableMap, "nullableMap", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    nullableMap,
+BENCHMARK_NAMED_PARAM(collectionSize, map, "map", false, false);
+BENCHMARK_NAMED_PARAM(collectionSize, nullableMap, "nullableMap", false, false);
+BENCHMARK_NAMED_PARAM(
+    collectionSize,
+    nullableMapLegacy,
     "nullableMap",
-    false,
+    true,
     false);
 BENCHMARK_NAMED_PARAM(
-    simpleSize,
-    nullableMapLegacy,
-    "nullableMap",
-    true,
-    false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    nullableMapLegacy,
-    "nullableMap",
-    true,
-    false);
-BENCHMARK_NAMED_PARAM(simpleSize, dictionaryMap, "dictionaryMap", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+    collectionSize,
     dictionaryMap,
     "dictionaryMap",
     false,
     false);
 BENCHMARK_NAMED_PARAM(
-    simpleSize,
+    collectionSize,
     dictionaryMapLegacy,
     "dictionaryMap",
     true,
     false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    dictionaryMapLegacy,
-    "dictionaryMap",
-    true,
-    false);
-BENCHMARK_NAMED_PARAM(simpleSize, constantMap, "constantMap", false, false);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
-    constantMap,
-    "constantMap",
-    false,
-    false);
-BENCHMARK_NAMED_PARAM(simpleSize, sparseMapLegacy, "nullableMap", true, true);
-BENCHMARK_RELATIVE_NAMED_PARAM(
-    vectorSize,
+BENCHMARK_NAMED_PARAM(collectionSize, constantMap, "constantMap", false, false);
+BENCHMARK_NAMED_PARAM(
+    collectionSize,
     sparseMapLegacy,
     "nullableMap",
     true,
     true);
-
-// There is no direct FlatMap baseline: the simple MAP reader cannot consume it.
-BENCHMARK_NAMED_PARAM(vectorSize, flatMap, "flatMap", false, false);
-BENCHMARK_NAMED_PARAM(vectorSize, flatMapLegacy, "flatMap", true, false);
+BENCHMARK_NAMED_PARAM(collectionSize, flatMap, "flatMap", false, false);
+BENCHMARK_NAMED_PARAM(collectionSize, flatMapLegacy, "flatMap", true, false);
 
 } // namespace
 
