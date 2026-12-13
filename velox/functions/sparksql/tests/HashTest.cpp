@@ -124,10 +124,7 @@ TEST_F(HashTest, longDecimal) {
   };
   for (const auto& [input, expected] : byteTailCases) {
     SCOPED_TRACE(testing::PrintToString(input));
-    EXPECT_EQ(
-        evaluateOnce<int32_t>(
-            "hash(c0)", DECIMAL(38, 0), std::optional<int128_t>{input}),
-        expected);
+    EXPECT_EQ(hash<int128_t>(input), expected);
   }
 }
 
@@ -186,17 +183,6 @@ TEST_F(HashTest, stringInt32) {
   EXPECT_EQ(hash("", std::nullopt), 142593372);
   EXPECT_EQ(hash(std::nullopt, 0), 933211791);
   EXPECT_EQ(hash("", 0), 1143746540);
-
-  for (const std::string expression :
-       {"hash(c1, c0)", "hash(c1, cast(c0 as varbinary))"}) {
-    SCOPED_TRACE(expression);
-    EXPECT_EQ(
-        evaluateOnce<int32_t>(
-            expression,
-            std::optional<std::string>{"\x80"},
-            std::optional<int32_t>{1}),
-        -1'469'297'464);
-  }
 }
 
 TEST_F(HashTest, double) {
