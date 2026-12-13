@@ -464,15 +464,18 @@ TEST_F(EncodeTest, outputBufferOwnership) {
     utf16LE.append("A\0", 2);
     utf32.append("\0\0\0A", 4);
   }
-  const std::vector<std::pair<std::string, std::string>> goldens{
-      {"UTF-8", ascii},
-      {"US-ASCII", ascii},
-      {"ISO-8859-1", ascii},
-      {"UTF-16", std::string("\xFE\xFF", 2) + utf16BE},
-      {"UTF-16BE", utf16BE},
-      {"UTF-16LE", utf16LE},
-      {"UTF-32", utf32},
-  };
+  const std::vector<
+      std::tuple<std::string, std::string, std::optional<std::string>>>
+      goldens{
+          {"UTF-8", ascii, std::nullopt},
+          {"UTF-8", ascii + "\xF4\x8F\xBF\xBF", std::nullopt},
+          {"US-ASCII", ascii, std::nullopt},
+          {"ISO-8859-1", ascii, std::nullopt},
+          {"UTF-16", ascii, std::string("\xFE\xFF", 2) + utf16BE},
+          {"UTF-16BE", ascii, utf16BE},
+          {"UTF-16LE", ascii, utf16LE},
+          {"UTF-32", ascii, utf32},
+      };
   for (const auto& [legacyCharsets, constantCharset] :
        {std::pair{false, false}, {false, true}, {true, true}}) {
     SCOPED_TRACE(legacyCharsets);
@@ -481,8 +484,9 @@ TEST_F(EncodeTest, outputBufferOwnership) {
         {SparkQueryConfig::qualify(SparkQueryConfig::kLegacyJavaCharsets),
          legacyCharsets ? "true" : "false"},
     });
-    for (const auto& [charset, expected] : goldens) {
+    for (const auto& [charset, input, copiedOutput] : goldens) {
       SCOPED_TRACE(charset);
+      SCOPED_TRACE(testing::PrintToString(input));
       for (const auto& [dictionary, lazy] :
            {std::pair{false, false},
             {false, true},
@@ -491,13 +495,7 @@ TEST_F(EncodeTest, outputBufferOwnership) {
         SCOPED_TRACE(dictionary);
         SCOPED_TRACE(lazy);
         testOutputLifetime(
-            ascii,
-            charset,
-            dictionary,
-            lazy,
-            constantCharset,
-            expected == ascii ? std::nullopt
-                              : std::optional<std::string>(expected));
+            input, charset, dictionary, lazy, constantCharset, copiedOutput);
       }
     }
   }
@@ -520,25 +518,6 @@ TEST_F(EncodeTest, outputBufferOwnership) {
         /*constantCharset=*/true,
         expected == ascii ? std::nullopt
                           : std::optional<std::string>(expected));
-  }
-}
-
-TEST_F(EncodeTest, utf8ZeroCopyOutputLifetime) {
-  for (const bool dictionary : {false, true}) {
-    for (const bool lazy : {false, true}) {
-      SCOPED_TRACE(dictionary);
-      SCOPED_TRACE(lazy);
-      for (const bool constantCharset : {false, true}) {
-        SCOPED_TRACE(constantCharset);
-        ASSERT_NO_FATAL_FAILURE(testOutputLifetime(
-            std::string(128, 'A') + "\xF4\x8F\xBF\xBF",
-            "UTF-8",
-            dictionary,
-            lazy,
-            constantCharset,
-            std::nullopt));
-      }
-    }
   }
 }
 
@@ -572,15 +551,19 @@ TEST_F(EncodeTest, iso8859) {
     for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
       SCOPED_TRACE(length);
       const std::string ascii(length, 'A');
-      const auto input =
-          ascii + "\xC3\xA9" + std::string("\0B", 2) + "\xC3\xBF" + ascii;
-      const auto expected =
-          ascii + "\xE9" + std::string("\0B", 2) + "\xFF" + ascii;
-      EXPECT_EQ(encode(input, "ISO-8859-1"), expected);
-      EXPECT_EQ(
-          evaluateOnce<std::string>(
-              "encode(c0, 'ISO-8859-1')", std::optional<std::string>(input)),
-          expected);
+      for (const bool asciiLeading : {false, true}) {
+        SCOPED_TRACE(asciiLeading);
+        const auto input =
+            (asciiLeading ? ascii + "\xC3\xA9" : "\xC3\xA9" + ascii) +
+            std::string("\0B", 2) + "\xC3\xBF" + ascii;
+        const auto expected = (asciiLeading ? ascii + "\xE9" : "\xE9" + ascii) +
+            std::string("\0B", 2) + "\xFF" + ascii;
+        EXPECT_EQ(encode(input, "ISO-8859-1"), expected);
+        EXPECT_EQ(
+            evaluateOnce<std::string>(
+                "encode(c0, 'ISO-8859-1')", std::optional<std::string>(input)),
+            expected);
+      }
     }
   }
 }
@@ -913,7 +896,7 @@ TEST_F(EncodeTest, standardValidBoundaries) {
       {"US-ASCII", "A", "?", "", true},
       {"ISO-8859-1", "A", "?", "", true},
   };
-  // Exercise the largest scalar independently of the encoder implementation.
+  // U+10FFFF, the largest Unicode scalar value.
   const std::string scalar = "\xF4\x8F\xBF\xBF";
   for (const bool replaceUnmappable : {false, true}) {
     SCOPED_TRACE(replaceUnmappable);

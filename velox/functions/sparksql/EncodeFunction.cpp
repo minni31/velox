@@ -25,7 +25,6 @@
 #include <string_view>
 #include <utility>
 
-#include <folly/Portability.h>
 #include <folly/Range.h>
 
 #include "velox/common/base/Exceptions.h"
@@ -141,24 +140,6 @@ size_t decodeCodePointWithAsciiFastPath(
   return decodeCodePoint(input, inputSize, position, codePoint);
 }
 
-bool isAscii(const StringView& input) {
-  if (input.empty()) {
-    return true;
-  }
-  if (static_cast<uint8_t>(input.data()[0]) >= 0x80) {
-    return false;
-  }
-  if (input.isInline()) {
-    for (size_t i = 1; i < input.size(); ++i) {
-      if (static_cast<uint8_t>(input.data()[i]) >= 0x80) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return stringCore::isAscii(input.data(), input.size());
-}
-
 size_t writeUtf8(char32_t codePoint, char* output) {
   if (codePoint <= 0x7F) {
     output[0] = static_cast<char>(codePoint);
@@ -217,7 +198,7 @@ Status unmappableCharacter(const StringView& charset) {
 }
 
 Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
-  if ((input.isInline() && isAscii(input)) ||
+  if ((input.isInline() && stringCore::isAscii(input.data(), input.size())) ||
       simdjson::validate_utf8(input.data(), input.size())) {
     result.setNoCopy(input);
     return Status::OK();
@@ -237,29 +218,30 @@ Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
   return Status::OK();
 }
 
-template <bool copyAsciiRuns>
-FOLLY_ALWAYS_INLINE Status encodeSingleByteNonAscii(
+Status encodeSingleByte(
     exec::StringWriter& result,
     const StringView& input,
     const StringView& charset,
     char32_t limit,
     bool replaceUnmappable) {
+  if (stringCore::isAscii(input.data(), input.size())) {
+    result.setNoCopy(input);
+    return Status::OK();
+  }
   result.resize(input.size());
   size_t inputPosition{0};
   size_t outputPosition{0};
   while (inputPosition < input.size()) {
-    if constexpr (copyAsciiRuns) {
-      if (static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
-        const auto begin = inputPosition++;
-        while (inputPosition < input.size() &&
-               static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
-          ++inputPosition;
-        }
-        const auto size = inputPosition - begin;
-        std::memcpy(result.data() + outputPosition, input.data() + begin, size);
-        outputPosition += size;
-        continue;
+    if (static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
+      const auto begin = inputPosition++;
+      while (inputPosition < input.size() &&
+             static_cast<uint8_t>(input.data()[inputPosition]) < 0x80) {
+        ++inputPosition;
       }
+      const auto size = inputPosition - begin;
+      std::memcpy(result.data() + outputPosition, input.data() + begin, size);
+      outputPosition += size;
+      continue;
     }
     char32_t codePoint;
     inputPosition +=
@@ -320,24 +302,6 @@ Status encodeLegacySingleByte(
   }
   result.resize(outputPosition);
   return Status::OK();
-}
-
-Status encodeSingleByte(
-    exec::StringWriter& result,
-    const StringView& input,
-    const StringView& charset,
-    char32_t limit,
-    bool replaceUnmappable) {
-  if (isAscii(input)) {
-    result.setNoCopy(input);
-    return Status::OK();
-  }
-  if (static_cast<uint8_t>(input.data()[0]) >= 0x80) {
-    return encodeSingleByteNonAscii<false>(
-        result, input, charset, limit, replaceUnmappable);
-  }
-  return encodeSingleByteNonAscii<true>(
-      result, input, charset, limit, replaceUnmappable);
 }
 
 template <bool bigEndian, bool includeBom>
