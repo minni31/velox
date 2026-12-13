@@ -18,6 +18,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/parse/ExpressionsParser.h"
 
 namespace facebook::velox::exec::test {
 class AssertQueryBuilder;
@@ -29,6 +30,12 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
  protected:
   void SetUp() override;
   void TearDown() override;
+
+  // Parse options shared by all generated plans, including companion plans.
+  parse::ParseOptions parseOptions_;
+
+  // Creates a plan builder with this fixture's parse options.
+  exec::test::PlanBuilder makePlanBuilder();
 
   std::vector<RowVectorPtr>
   makeVectors(const RowTypePtr& rowType, vector_size_t size, int numVectors);

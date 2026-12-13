@@ -688,6 +688,35 @@ TEST_F(SimpleAggregateAdapterTest, forwardsConstantInputs) {
       .assertResults(expected);
 }
 
+TEST_F(SimpleAggregateAdapterTest, aggregationParseOptions) {
+  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 1, 2, 2})});
+  for (const bool parseIntegerAsBigint : {true, false}) {
+    SCOPED_TRACE(parseIntegerAsBigint);
+    parseOptions_.parseIntegerAsBigint = parseIntegerAsBigint;
+    for (const bool grouped : {false, true}) {
+      SCOPED_TRACE(grouped);
+      std::vector<VectorPtr> expectedColumns;
+      if (grouped) {
+        expectedColumns.push_back(makeFlatVector<int64_t>({1, 2}));
+      }
+      const auto size = grouped ? 2 : 1;
+      if (parseIntegerAsBigint) {
+        expectedColumns.push_back(makeConstant<int64_t>(4, size));
+      } else {
+        expectedColumns.push_back(makeConstant<int32_t>(4, size));
+      }
+      AggregationTester(*this)
+          .inputs(split(input, 2))
+          .groupBy(
+              grouped ? std::vector<std::string>{"c0"}
+                      : std::vector<std::string>{})
+          .aggregates({"min(4)"})
+          .withCompanion()
+          .assertResults(makeRowVector(expectedColumns));
+    }
+  }
+}
+
 TEST_F(SimpleAggregateAdapterTest, functionLevelVariables) {
   auto inputVectors = makeRowVector({makeFlatVector<int64_t>({1, 2, 3, 4})});
   std::vector<double> finalResult = {2.5};

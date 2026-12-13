@@ -69,7 +69,8 @@ void testIgnoreNullInputs(
     const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config,
     exec::test::DuckDbQueryRunner& duckDbQueryRunner,
-    memory::MemoryPool* pool);
+    memory::MemoryPool* pool,
+    const parse::ParseOptions& parseOptions);
 
 RowVectorPtr makeNullInput(
     const std::vector<core::CallTypedExprPtr>& aggregateCalls,
@@ -78,6 +79,12 @@ RowVectorPtr makeNullInput(
     memory::MemoryPool* pool);
 
 } // namespace
+
+PlanBuilder AggregationTestBase::makePlanBuilder() {
+  PlanBuilder builder(pool());
+  builder.setParseOptions(parseOptions_);
+  return builder;
+}
 
 std::vector<RowVectorPtr> AggregationTestBase::makeVectors(
     const RowTypePtr& rowType,
@@ -322,10 +329,12 @@ getFunctionNamesAndArgs(const std::vector<std::string>& aggregates) {
 std::vector<std::string> getFunctionNames(
     std::function<void(exec::test::PlanBuilder&)> makeSource,
     const std::vector<std::string>& aggregates,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    const parse::ParseOptions& parseOptions) {
   std::vector<std::string> functionNames;
 
   PlanBuilder builder(pool);
+  builder.setParseOptions(parseOptions);
   makeSource(builder);
 
   builder.singleAggregation({}, aggregates);
@@ -347,8 +356,10 @@ std::vector<std::string> getFunctionNames(
 bool hasOrderSensitive(
     std::function<void(exec::test::PlanBuilder&)> makeSource,
     const std::vector<std::string>& aggregates,
-    memory::MemoryPool* pool) {
-  auto functionNames = getFunctionNames(makeSource, aggregates, pool);
+    memory::MemoryPool* pool,
+    const parse::ParseOptions& parseOptions) {
+  auto functionNames =
+      getFunctionNames(makeSource, aggregates, pool, parseOptions);
   return std::any_of(
       functionNames.begin(), functionNames.end(), [](const auto& functionName) {
         auto* entry = exec::getAggregateFunctionEntry(functionName);
@@ -360,9 +371,13 @@ bool hasOrderSensitive(
 bool hasOrderSensitive(
     const std::vector<RowVectorPtr>& data,
     const std::vector<std::string>& aggregates,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    const parse::ParseOptions& parseOptions) {
   return hasOrderSensitive(
-      [&](PlanBuilder& builder) { builder.values(data); }, aggregates, pool);
+      [&](PlanBuilder& builder) { builder.values(data); },
+      aggregates,
+      pool,
+      parseOptions);
 }
 
 // Require every aggregate's fast path so tests can compare partial states.
@@ -544,7 +559,7 @@ void AggregationTestBase::testCompanionExtract(
     bool streaming) {
   {
     SCOPED_TRACE("Run partial + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
     builder
         .partialAggregation(
@@ -564,9 +579,10 @@ void AggregationTestBase::testCompanionExtract(
   }
 
   if (!inputs.groupingKeys.empty() &&
-      !hasOrderSensitive(inputs.data, inputs.aggregates, pool())) {
+      !hasOrderSensitive(
+          inputs.data, inputs.aggregates, pool(), parseOptions_)) {
     SCOPED_TRACE("Run partial + final with spilling");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
 
     // Spilling needs at least 2 batches of input. Use round-robin
@@ -629,7 +645,7 @@ void AggregationTestBase::testCompanionExtract(
 
   {
     SCOPED_TRACE("Run single");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
     builder
         .singleAggregation(inputs.partialGroupingKeys, inputs.partialAggregates)
@@ -647,7 +663,7 @@ void AggregationTestBase::testCompanionExtract(
 
   {
     SCOPED_TRACE("Run partial + intermediate + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
     builder
         .partialAggregation(
@@ -670,7 +686,7 @@ void AggregationTestBase::testCompanionExtract(
 
   if (!inputs.groupingKeys.empty()) {
     SCOPED_TRACE("Run partial + local exchange + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
     builder
         .partialAggregation(
@@ -694,7 +710,7 @@ void AggregationTestBase::testCompanionExtract(
   {
     SCOPED_TRACE(
         "Run partial + local exchange + intermediate + local exchange + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
     builder
         .partialAggregation(
@@ -756,7 +772,7 @@ void AggregationTestBase::testCompanionMergeExtract(
     const std::unordered_map<std::string, std::string>& config) {
   {
     SCOPED_TRACE("Run partial + intermediate + final merge extract");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
 
     builder
@@ -793,7 +809,7 @@ void AggregationTestBase::testCompanionMergeExtract(
     // Verify that merge-extract companions ignore null intermediate inputs.
     // Produce real intermediate states from the raw input, add null-bearing
     // copies, then merge and validate using the original result assertion.
-    PlanBuilder partialBuilder(pool());
+    auto partialBuilder = makePlanBuilder();
     inputs.makeSource(partialBuilder);
     partialBuilder
         .partialAggregation(
@@ -803,7 +819,7 @@ void AggregationTestBase::testCompanionMergeExtract(
                                        .configs(config)
                                        .copyResults(pool());
 
-    PlanBuilder mergeExtractBuilder(pool());
+    auto mergeExtractBuilder = makePlanBuilder();
     mergeExtractBuilder.values({intermediateInput})
         .singleAggregation(inputs.groupingKeys, inputs.mergeExtractAggregates);
     const auto& mergeExtractNode = static_cast<const core::AggregationNode&>(
@@ -818,7 +834,7 @@ void AggregationTestBase::testCompanionMergeExtract(
     const auto inputWithNulls = makeNullInput(
         mergeExtractCalls, inputs.groupingKeys, intermediateInput, pool());
     if (inputWithNulls) {
-      PlanBuilder builder(pool());
+      auto builder = makePlanBuilder();
       builder.values({inputWithNulls})
           .singleAggregation(
               inputs.groupingKeys, inputs.mergeExtractAggregates);
@@ -843,7 +859,7 @@ void AggregationTestBase::testCompanionMerge(
 
   // Returns a builder with the intermediate states of the input copies.
   auto makeIntermediate = [&]() {
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     inputs.makeSource(builder);
 
     // Copy every row with a key that numbers the copies, so that the copies
@@ -908,7 +924,7 @@ void AggregationTestBase::testCompanionMerge(
             .config(core::QueryConfig::kMaxOutputBatchRows, 2)
             .results(task);
 
-    auto mergePlan = PlanBuilder(pool())
+    auto mergePlan = makePlanBuilder()
                          .values(nullFirstIntermediateRows(
                              intermediateInputs,
                              groupingKeys.size(),
@@ -973,7 +989,7 @@ void AggregationTestBase::testReadFromFiles(
     const std::vector<std::string>& postAggregationProjections,
     std::function<exec::TaskPtr(exec::test::AssertQueryBuilder&)> assertResults,
     const std::unordered_map<std::string, std::string>& config) {
-  PlanBuilder builder(pool());
+  auto builder = makePlanBuilder();
   makeSource(builder);
 
   if (!isTableScanSupported(builder.planNode()->outputType())) {
@@ -993,7 +1009,7 @@ void AggregationTestBase::testReadFromFiles(
   // Splits and writes the input vectors into two files, to some extent,
   // involves shuffling of the inputs. So only split input if aggregate
   // is non-orderSensitive. Otherwise, only write into a single file.
-  if (!hasOrderSensitive(makeSource, aggregates, pool()) &&
+  if (!hasOrderSensitive(makeSource, aggregates, pool(), parseOptions_) &&
       input->size() >= 2) {
     auto size1 = input->size() / 2;
     auto size2 = input->size() - size1;
@@ -1062,7 +1078,7 @@ RowVectorPtr AggregationTestBase::validateStreamingInTestAggregations(
     const std::vector<std::string>& aggregates,
     const std::unordered_map<std::string, std::string>& config,
     const std::vector<std::string>& projections) {
-  PlanBuilder builder(pool());
+  auto builder = makePlanBuilder();
   makeSource(builder);
   auto input = AssertQueryBuilder(builder.planNode())
                    .configs(config)
@@ -1132,10 +1148,11 @@ RowVectorPtr AggregationTestBase::validateStreamingInTestAggregations(
   for (const auto& actualResults : {actualResults1, actualResults2}) {
     auto actual = makeRowVector(names, actualResults);
     if (!projections.empty()) {
-      actual = AssertQueryBuilder(PlanBuilder(pool())
-                                      .values({actual})
-                                      .project(projections)
-                                      .planNode())
+      actual = AssertQueryBuilder(
+                   makePlanBuilder()
+                       .values({actual})
+                       .project(projections)
+                       .planNode())
                    .configs(config)
                    .copyResults(pool());
     }
@@ -1159,7 +1176,7 @@ void AggregationTestBase::testAggregationsImpl(
     bool streaming) {
   {
     SCOPED_TRACE("Run partial + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     builder.partialAggregation(groupingKeys, aggregates).finalAggregation();
     if (!postAggregationProjections.empty()) {
@@ -1172,9 +1189,9 @@ void AggregationTestBase::testAggregationsImpl(
   }
 
   if (!groupingKeys.empty() &&
-      !hasOrderSensitive(makeSource, aggregates, pool())) {
+      !hasOrderSensitive(makeSource, aggregates, pool(), parseOptions_)) {
     SCOPED_TRACE("Run partial + final with spilling");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
 
     // Spilling needs at least 2 batches of input. Use round-robin
@@ -1238,7 +1255,7 @@ void AggregationTestBase::testAggregationsImpl(
 
   if (!groupingKeys.empty()) {
     SCOPED_TRACE("Run partial + final with abandon partial agg");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
 
     core::PlanNodeId partialNodeId;
@@ -1274,7 +1291,7 @@ void AggregationTestBase::testAggregationsImpl(
 
   {
     SCOPED_TRACE("Run single");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     builder.singleAggregation(groupingKeys, aggregates);
     if (!postAggregationProjections.empty()) {
@@ -1287,9 +1304,9 @@ void AggregationTestBase::testAggregationsImpl(
   }
 
   if (!groupingKeys.empty() &&
-      !hasOrderSensitive(makeSource, aggregates, pool())) {
+      !hasOrderSensitive(makeSource, aggregates, pool(), parseOptions_)) {
     SCOPED_TRACE("Run single with spilling");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     core::PlanNodeId aggregationNodeId;
     builder.singleAggregation(groupingKeys, aggregates)
@@ -1325,7 +1342,7 @@ void AggregationTestBase::testAggregationsImpl(
 
   {
     SCOPED_TRACE("Run partial + intermediate + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
 
     builder.partialAggregation(groupingKeys, aggregates)
@@ -1343,7 +1360,7 @@ void AggregationTestBase::testAggregationsImpl(
 
   if (!groupingKeys.empty()) {
     SCOPED_TRACE("Run partial + local exchange + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
 
     builder.partialAggregation(groupingKeys, aggregates)
@@ -1362,7 +1379,7 @@ void AggregationTestBase::testAggregationsImpl(
   {
     SCOPED_TRACE(
         "Run partial + local exchange + intermediate + local exchange + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
 
     builder.partialAggregation(groupingKeys, aggregates);
@@ -1401,7 +1418,7 @@ void AggregationTestBase::testStreamingAggregationsImpl(
     const std::unordered_map<std::string, std::string>& config) {
   {
     SCOPED_TRACE("Test StreamingAggregation: run single");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     builder.orderBy(groupingKeys, false)
         .streamingAggregation(
@@ -1422,7 +1439,7 @@ void AggregationTestBase::testStreamingAggregationsImpl(
   {
     SCOPED_TRACE(
         "Test StreamingAggregation: run partial + final StreamingAggregation");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     builder.orderBy(groupingKeys, false)
         .partialStreamingAggregation(groupingKeys, aggregates)
@@ -1439,7 +1456,7 @@ void AggregationTestBase::testStreamingAggregationsImpl(
   {
     SCOPED_TRACE(
         "Test StreamingAggregation: run partial + intermediate + final");
-    PlanBuilder builder(pool());
+    auto builder = makePlanBuilder();
     makeSource(builder);
     builder.orderBy(groupingKeys, false)
         .partialStreamingAggregation(groupingKeys, aggregates)
@@ -1481,14 +1498,15 @@ void AggregationTestBase::testAggregations(
       assertResults,
       config,
       duckDbQueryRunner_,
-      pool());
+      pool(),
+      parseOptions_);
 
   if (incremental) {
     SCOPED_TRACE("testIncrementalAggregation");
     testIncrementalAggregation(makeSource, aggregates, config);
   }
 
-  if (!hasOrderSensitive(makeSource, aggregates, pool()) &&
+  if (!hasOrderSensitive(makeSource, aggregates, pool(), parseOptions_) &&
       !groupingKeys.empty()) {
     testStreamingAggregationsImpl(
         makeSource,
@@ -1654,14 +1672,17 @@ void testIgnoreNullInputs(
     const std::function<exec::TaskPtr(AssertQueryBuilder&)>& assertResults,
     const std::unordered_map<std::string, std::string>& config,
     exec::test::DuckDbQueryRunner& duckDbQueryRunner,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    const parse::ParseOptions& parseOptions) {
   PlanBuilder sourceBuilder(pool);
+  sourceBuilder.setParseOptions(parseOptions);
   makeSource(sourceBuilder);
   const auto sourceInput = AssertQueryBuilder(sourceBuilder.planNode())
                                .configs(config)
                                .copyResults(pool);
 
   PlanBuilder builder(pool);
+  builder.setParseOptions(parseOptions);
   makeSource(builder);
   builder.singleAggregation(groupingKeys, aggregates);
   const auto& aggregationNode =
@@ -1695,6 +1716,7 @@ void testIgnoreNullInputs(
   if (nullInput) {
     SCOPED_TRACE("raw input");
     PlanBuilder actualBuilder(pool);
+    actualBuilder.setParseOptions(parseOptions);
     actualBuilder.values({nullInput})
         .singleAggregation(groupingKeys, aggregates);
     if (!postAggregationProjections.empty()) {
@@ -1713,7 +1735,7 @@ void AggregationTestBase::testIncrementalAggregation(
     const std::function<void(exec::test::PlanBuilder&)>& makeSource,
     const std::vector<std::string>& aggregates,
     const std::unordered_map<std::string, std::string>& config) {
-  PlanBuilder builder(pool());
+  auto builder = makePlanBuilder();
   makeSource(builder);
   auto data = AssertQueryBuilder(builder.planNode())
                   .configs(config)
@@ -1854,7 +1876,7 @@ void AggregationTestBase::testFailingAggregations(
     bool streaming) {
   {
     SCOPED_TRACE("Run single");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.singleAggregation(groupingKeys, aggregates);
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(builder.planNode())
@@ -1865,7 +1887,7 @@ void AggregationTestBase::testFailingAggregations(
 
   {
     SCOPED_TRACE("Run partial + final");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.partialAggregation(groupingKeys, aggregates).finalAggregation();
     VELOX_ASSERT_THROW(
         AssertQueryBuilder(builder.planNode())
@@ -1876,7 +1898,7 @@ void AggregationTestBase::testFailingAggregations(
 
   {
     SCOPED_TRACE("Run partial + final with abandon partial agg");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.partialAggregation(groupingKeys, aggregates)
         .intermediateAggregation()
         .finalAggregation();
@@ -1888,7 +1910,7 @@ void AggregationTestBase::testFailingAggregations(
 
   {
     SCOPED_TRACE("Run partial + intermediate + final");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.partialAggregation(groupingKeys, aggregates)
         .intermediateAggregation()
         .finalAggregation();
@@ -1901,7 +1923,7 @@ void AggregationTestBase::testFailingAggregations(
 
   if (!groupingKeys.empty()) {
     SCOPED_TRACE("Run partial + local exchange + final");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.partialAggregation(groupingKeys, aggregates)
         .localPartition(groupingKeys)
         .finalAggregation();
@@ -1915,7 +1937,7 @@ void AggregationTestBase::testFailingAggregations(
   {
     SCOPED_TRACE(
         "Run partial + local exchange + intermediate + local exchange + final");
-    auto builder = PlanBuilder(pool()).values(data);
+    auto builder = makePlanBuilder().values(data);
     builder.partialAggregation(groupingKeys, aggregates);
 
     if (groupingKeys.empty()) {
@@ -2032,7 +2054,7 @@ void AggregationTestBase::AggregationTester::addSource(
 
 std::vector<std::vector<TypePtr>>
 AggregationTestBase::AggregationTester::aggregateArgTypes() const {
-  PlanBuilder builder(test_.pool());
+  auto builder = test_.makePlanBuilder();
   addSource(builder);
   builder.singleAggregation(groupingKeys_, aggregates_);
   const auto& aggregationNode =
