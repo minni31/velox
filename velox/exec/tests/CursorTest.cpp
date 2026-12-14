@@ -22,9 +22,11 @@
 #include <folly/executors/GlobalExecutor.h>
 #include <folly/executors/InlineExecutor.h>
 #include <folly/executors/ManualExecutor.h>
+#include <folly/executors/ThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 #include <folly/synchronization/Baton.h>
 #include <gmock/gmock.h>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
@@ -61,6 +63,22 @@ class EagerExecutor : public folly::Executor {
  private:
   // Runs scheduled functions on separate threads.
   folly::CPUThreadPoolExecutor executor_;
+};
+
+// Records executor destruction without extending the executor's lifetime.
+class ExecutorDestructionObserver
+    : public folly::ThreadPoolExecutor::TaskObserver {
+ public:
+  explicit ExecutorDestructionObserver(
+      std::shared_ptr<std::atomic<bool>> destroyed)
+      : destroyed_(std::move(destroyed)) {}
+
+  ~ExecutorDestructionObserver() override {
+    destroyed_->store(true);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<bool>> destroyed_;
 };
 
 class CursorTest : public OperatorTestBase {
@@ -113,6 +131,41 @@ class CursorTest : public OperatorTestBase {
     EXPECT_TRUE(closedDrivers.front().expired());
   }
 
+  static void withBusyGlobalPool(const std::function<void()>& test) {
+    auto executor = folly::getGlobalCPUExecutor();
+    const auto numThreads = folly::getGlobalCPUExecutorCounters().numThreads;
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t numStarted{0};
+    bool released{false};
+    std::vector<folly::Future<folly::Unit>> blockers;
+    auto cleanup = folly::makeGuard([&] {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+      }
+      cv.notify_all();
+      for (auto& blocker : blockers) {
+        blocker.wait();
+      }
+    });
+    for (size_t i = 0; i < numThreads; ++i) {
+      blockers.push_back(folly::via(executor.get(), [&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        ++numStarted;
+        cv.notify_all();
+        cv.wait(lock, [&] { return released; });
+      }));
+    }
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
+        return numStarted == numThreads;
+      }));
+    }
+    test();
+  }
+
   void assertCursorDestroyedInlineWithOwnedExecutor(TaskState terminalState) {
     constexpr std::chrono::seconds kTimeout{10};
     constexpr std::string_view kErrorMessage{"injected driver error"};
@@ -121,6 +174,7 @@ class CursorTest : public OperatorTestBase {
     std::mutex cursorMutex;
     auto cursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
     auto task = cursor->task();
+    auto deleted = task->taskDeletionFuture();
     auto resumed = folly::Future<folly::Unit>::makeEmpty();
     auto destroyCursor = [&] {
       std::unique_ptr<TaskCursor> cursorToDestroy;
@@ -149,6 +203,8 @@ class CursorTest : public OperatorTestBase {
       if (resumed.valid()) {
         resumed.wait();
       }
+      task.reset();
+      EXPECT_TRUE(std::move(deleted).wait(kTimeout));
     });
 
     ContinueFuture future = ContinueFuture::makeEmpty();
@@ -384,6 +440,7 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelAfterConsumerWakeupSelected) {
     }
     auto cursor = TaskCursor::create(params);
     auto task = cursor->task();
+    auto deleted = task->taskDeletionFuture();
     auto resumed = folly::Future<folly::Unit>::makeEmpty();
     SCOPED_TESTVALUE_SET(
         "facebook::velox::exec::Driver::runInternal",
@@ -399,13 +456,18 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelAfterConsumerWakeupSelected) {
         }));
     auto cleanup = folly::makeGuard([&] {
       task->requestCancel();
-      startProducing.post();
-      releaseWakeup.post();
+      if (!startProducing.ready()) {
+        startProducing.post();
+      }
+      if (!releaseWakeup.ready()) {
+        releaseWakeup.post();
+      }
       if (resumed.valid()) {
         resumed.wait();
       }
       cursor.reset();
-      task->allDriversClosedFuture().wait();
+      task.reset();
+      EXPECT_TRUE(std::move(deleted).wait(kTimeout));
     });
 
     ContinueFuture future = ContinueFuture::makeEmpty();
@@ -432,42 +494,37 @@ DEBUG_ONLY_TEST_F(CursorTest, cancelAfterConsumerWakeupSelected) {
   }
 }
 
+TEST_F(CursorTest, cursorDestructionJoinsOwnedExecutor) {
+  withBusyGlobalPool([&] {
+    for (const bool readAll : {false, true}) {
+      SCOPED_TRACE(readAll);
+      auto cursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
+      auto deleted = cursor->task()->taskDeletionFuture();
+      auto executorDestroyed = std::make_shared<std::atomic<bool>>(false);
+      auto* executor = dynamic_cast<folly::CPUThreadPoolExecutor*>(
+          cursor->task()->queryCtx()->executor());
+      ASSERT_NE(executor, nullptr);
+      executor->addTaskObserver(
+          std::make_unique<ExecutorDestructionObserver>(executorDestroyed));
+
+      if (readAll) {
+        EXPECT_EQ(drainAsync(*cursor), 30);
+      } else {
+        ASSERT_TRUE(cursor->moveNext());
+      }
+      cursor.reset();
+      EXPECT_TRUE(executorDestroyed->load());
+      EXPECT_TRUE(std::move(deleted).wait(std::chrono::seconds(10)));
+    }
+  });
+}
+
 DEBUG_ONLY_TEST_F(
     CursorTest,
     destroyCursorInlineWithOwnedExecutorAndBusyGlobalPool) {
-  auto executor = folly::getGlobalCPUExecutor();
-  const auto numThreads = folly::getGlobalCPUExecutorCounters().numThreads;
-  std::mutex mutex;
-  std::condition_variable cv;
-  size_t numStarted{0};
-  bool released{false};
-  std::vector<folly::Future<folly::Unit>> blockers;
-  auto cleanup = folly::makeGuard([&] {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      released = true;
-    }
-    cv.notify_all();
-    for (auto& blocker : blockers) {
-      blocker.wait();
-    }
+  withBusyGlobalPool([&] {
+    assertCursorDestroyedInlineWithOwnedExecutor(TaskState::kCanceled);
   });
-  for (size_t i = 0; i < numThreads; ++i) {
-    blockers.push_back(folly::via(executor.get(), [&] {
-      std::unique_lock<std::mutex> lock(mutex);
-      ++numStarted;
-      cv.notify_all();
-      cv.wait(lock, [&] { return released; });
-    }));
-  }
-  {
-    std::unique_lock<std::mutex> lock(mutex);
-    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(10), [&] {
-      return numStarted == numThreads;
-    }));
-  }
-
-  assertCursorDestroyedInlineWithOwnedExecutor(TaskState::kCanceled);
 }
 
 DEBUG_ONLY_TEST_F(CursorTest, destroyCursorInlineOnAbortWithOwnedExecutor) {

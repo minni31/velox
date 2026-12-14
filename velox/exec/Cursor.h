@@ -131,6 +131,11 @@ struct CursorParameters {
 /// Abstract interface for iterating over query results. TaskCursor manages
 /// task execution and provides batch-level access to output vectors.
 ///
+/// Parallel cursors join their owned executor on destruction, except when
+/// destroyed from an inline consumer notification or their own driver worker.
+/// These reentrant cases finish cleanup asynchronously; caller-owned memory
+/// pools must outlive the task and any retained results.
+///
 /// Example usage:
 /// @code
 ///
