@@ -176,9 +176,10 @@ void CaseExprBase::computePropagatesNulls() {
   // Propagates nulls when all of the following conditions are met:
   // - All THEN clauses and the optional ELSE clause propagate nulls.
   // - All THEN clauses and the optional ELSE clause use the same fields.
-  // - The subject and all WHEN clauses use a subset of these fields.
+  // - The subject and all WHEN clauses are literal constants or propagate
+  //   nulls from the same fields.
   // A null in any of these fields then makes every THEN and ELSE clause
-  // return null, whichever case the row matches.
+  // return null without suppressing errors in the subject or WHEN clauses.
   propagatesNulls_ = false;
 
   const auto& fields = thenClause(0)->distinctFields();
@@ -186,10 +187,13 @@ void CaseExprBase::computePropagatesNulls() {
     return clause->propagatesNulls() &&
         Expr::isSameFields(fields, clause->distinctFields());
   };
+  auto canPruneForCondition = [&](const ExprPtr& clause) {
+    return clause->isConstant() || propagatesNullsOfFields(clause);
+  };
 
   for (size_t i = 0; i < numCases_; ++i) {
     if (!propagatesNullsOfFields(thenClause(i)) ||
-        !Expr::isSubsetOfFields(whenClause(i)->distinctFields(), fields)) {
+        !canPruneForCondition(whenClause(i))) {
       return;
     }
   }
@@ -198,8 +202,7 @@ void CaseExprBase::computePropagatesNulls() {
     return;
   }
 
-  if (hasSubject_ &&
-      !Expr::isSubsetOfFields(subject()->distinctFields(), fields)) {
+  if (hasSubject_ && !canPruneForCondition(subject())) {
     return;
   }
 
