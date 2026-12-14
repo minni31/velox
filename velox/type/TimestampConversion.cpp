@@ -202,14 +202,14 @@ bool tryParseDateString(
   const size_t yearStart{pos};
   // First parse the year.
   for (; pos < len && characterIsDigit(buf[pos]); pos++) {
-    // Reject an extra digit before adding it, so a long year cannot overflow.
     if (maxYearDigits.has_value() && pos - yearStart == *maxYearDigits) {
       return false;
     }
-    year = checkedPlus((buf[pos] - '0'), checkedMultiply(year, 10));
-    if (year > kMaxYear) {
-      break;
+    const int32_t digit{buf[pos] - '0'};
+    if (year > (kMaxYear - digit) / 10) {
+      return false;
     }
+    year = year * 10 + digit;
   }
   /// Spark digits of year must >= 4. The following formats are allowed:
   /// `[+-]yyyy*`
