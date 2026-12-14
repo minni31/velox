@@ -468,9 +468,13 @@ TEST_F(DriverTest, error) {
     EXPECT_NE(e.message().find("Cannot divide by 0"), std::string::npos);
   }
   EXPECT_EQ(numRead, 0);
-  // Error delivery does not wait for task notifications or driver thread exit.
-  std::move(stateFutures_.at(0)).get(std::chrono::seconds(1));
-  EXPECT_TRUE(tasks_[0]->taskCompletionFuture().wait(std::chrono::seconds(1)));
+  EXPECT_TRUE(stateFutures_.at(0).isReady());
+  // Realized immediately since task not running.
+  EXPECT_TRUE(
+      tasks_[0]
+          ->taskCompletionFuture()
+          .within(std::chrono::microseconds(1'000'000))
+          .isReady());
   EXPECT_EQ(tasks_[0]->state(), TaskState::kFailed);
 }
 
