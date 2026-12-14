@@ -15,6 +15,7 @@
  */
 
 #include <optional>
+#include <utility>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
@@ -166,6 +167,48 @@ TEST_F(ArraySortTest, constant) {
   result = evaluateConstant(2, data);
   expected = makeConstantArray<int64_t>(size, {6, 6, 6, 6});
   assertEqualVectors(expected, result);
+}
+
+TEST_F(ArraySortTest, overlappingRanges) {
+  auto input = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      2,
+      makeIndices({0, 1}),
+      makeIndices({3, 3}),
+      makeFlatVector<int64_t>({3, 2, 1, 0}));
+  ASSERT_TRUE(input->hasOverlappingRanges());
+  auto data = makeRowVector({input});
+  auto ascending = makeArrayVector<int64_t>({{1, 2, 3}, {0, 1, 2}});
+  auto descending = makeArrayVector<int64_t>({{3, 2, 1}, {2, 1, 0}});
+  for (const auto& [expression, expected] :
+       std::vector<std::pair<std::string, VectorPtr>>{
+           {"array_sort(c0)", ascending},
+           {"sort_array(c0)", ascending},
+           {"sort_array(c0, false)", descending}}) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, data));
+    assertEqualVectors(
+        expected, evaluateSimplified<ArrayVector>(expression, data));
+  }
+}
+
+TEST_F(ArraySortTest, overlappingRangesWithCaptures) {
+  auto input = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      2,
+      makeIndices({0, 0}),
+      makeIndices({2, 2}),
+      makeFlatVector<int64_t>({1, 2}));
+  auto data = makeRowVector({input, makeFlatVector<int64_t>({0, 3})});
+  auto expected = makeArrayVector<int64_t>({{1, 2}, {2, 1}});
+  const std::string expression = "array_sort(c0, x -> abs(subtract(x, c1)))";
+  assertEqualVectors(expected, evaluate(expression, data));
+  assertEqualVectors(
+      expected, evaluateSimplified<ArrayVector>(expression, data));
 }
 
 TEST_F(ArraySortTest, lambda) {

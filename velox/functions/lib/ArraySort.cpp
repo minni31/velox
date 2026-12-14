@@ -53,6 +53,11 @@ BufferPtr sortElements(
 
   auto decodedIndices = decodedElements->indices();
   context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
+    // Offsets and sizes of null arrays are undefined.
+    if (inputArray.isNullAt(row)) {
+      return;
+    }
+
     const auto size = inputArray.sizeAt(row);
     const auto offset = inputArray.offsetAt(row);
 
@@ -241,9 +246,9 @@ class ArraySortFunction : public exec::VectorFunction {
   /// In order to prevent copies of array elements with complex data type, the
   /// function reuses the internal elements() vector from the original
   /// ArrayVector. A new vector is created containing the indices of the sorted
-  /// elements in the output, and wrapped into a DictionaryVector. The 'lengths'
-  /// and 'offsets' vectors that control where output arrays start and end
-  /// remain the same in the output ArrayVector.
+  /// elements in the output, and wrapped into a DictionaryVector.
+  /// Non-overlapping input retains its offsets and sizes; overlapping ranges
+  /// may be normalized before sorting.
 
   explicit ArraySortFunction(
       bool ascending,
@@ -289,8 +294,10 @@ class ArraySortFunction : public exec::VectorFunction {
       const SelectivityVector& rows,
       const VectorPtr& arg,
       exec::EvalCtx& context) const {
-    // Acquire the array elements vector.
-    auto inputArray = arg->as<ArrayVector>();
+    exec::LocalDecodedVector arrayDecoder(context, *arg, rows);
+    auto flattenedArray =
+        flattenArrayWithOverlappingRanges(rows, arg, *arrayDecoder.get());
+    auto inputArray = flattenedArray.get();
     VectorPtr resultElements;
 
     if constexpr (velox::TypeTraits<Kind>::isPrimitiveType) {
@@ -315,15 +322,23 @@ class ArraySortFunction : public exec::VectorFunction {
           throwOnNestedNull_);
     }
 
+    auto resultNulls = inputArray->nulls();
+    auto resultNullCount = inputArray->getNullCount();
+    if (flattenedArray != arg && !rows.isAllSelected()) {
+      // Flattening only initializes metadata for selected rows.
+      resultNulls = addNullsForUnselectedRows(flattenedArray, rows);
+      resultNullCount = std::nullopt;
+    }
+
     return std::make_shared<ArrayVector>(
         context.pool(),
         inputArray->type(),
-        inputArray->nulls(),
+        std::move(resultNulls),
         rows.end(),
         inputArray->offsets(),
         inputArray->sizes(),
         resultElements,
-        inputArray->getNullCount());
+        resultNullCount);
   }
 
   const bool ascending_;
@@ -346,7 +361,8 @@ class ArraySortLambdaFunction : public exec::VectorFunction {
     exec::LocalDecodedVector arrayDecoder(context, *args[0], rows);
     auto& decodedArray = *arrayDecoder.get();
 
-    auto flatArray = flattenArray(rows, args[0], decodedArray);
+    auto flatArray =
+        flattenArrayWithOverlappingRanges(rows, args[0], decodedArray);
 
     auto numElements = flatArray->elements()->size();
     const std::vector<VectorPtr> lambdaArgs = {flatArray->elements()};

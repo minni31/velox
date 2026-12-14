@@ -28,6 +28,32 @@ class LambdaFunctionUtilTest : public testing::Test,
   }
 };
 
+TEST_F(LambdaFunctionUtilTest, flattenOverlappingRangesWithSingleRow) {
+  auto input = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      2,
+      makeIndices({0, 1}),
+      makeIndices({3, 3}),
+      makeFlatVector<int64_t>({3, 2, 1, 0}));
+  ASSERT_TRUE(input->hasOverlappingRanges());
+
+  SelectivityVector rows(2, false);
+  rows.setValid(1, true);
+  rows.updateBounds();
+  DecodedVector decodedInput(*input, rows);
+  EXPECT_EQ(
+      input, flattenArrayWithOverlappingRanges(rows, input, decodedInput));
+
+  auto wrapped = wrapInDictionary(makeIndices({1, 0}), input);
+  DecodedVector decodedWrapped(*wrapped, rows);
+  auto result =
+      flattenArrayWithOverlappingRanges(rows, wrapped, decodedWrapped);
+  auto expected = makeArrayVector<int64_t>({{}, {3, 2, 1}});
+  velox::test::assertEqualVectors(expected, result, rows);
+}
+
 TEST_F(LambdaFunctionUtilTest, addNullsForUnselectedRows) {
   auto vector = makeFlatVector<int64_t>({1, 2, 3, 4, 5});
 

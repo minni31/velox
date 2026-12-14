@@ -21,6 +21,7 @@
 
 #include <fmt/format.h>
 #include <cstdint>
+#include <utility>
 
 using namespace facebook::velox;
 using namespace facebook::velox::test;
@@ -485,6 +486,91 @@ TEST_P(ArraySortTest, encodedElements) {
   // Apply sort twice.
   result = evaluate("array_sort(array_sort(c0))", {makeRowVector({array})});
   assertEqualVectors(expected, result);
+}
+
+TEST_F(ArraySortTest, overlappingRanges) {
+  auto test = [&](const VectorPtr& elements,
+                  const VectorPtr& expectedAscending,
+                  const VectorPtr& expectedDescending) {
+    auto input = std::make_shared<ArrayVector>(
+        pool(),
+        ARRAY(elements->type()),
+        nullptr,
+        2,
+        makeIndices({0, 1}),
+        makeIndices({3, 3}),
+        elements);
+    ASSERT_TRUE(input->hasOverlappingRanges());
+    auto data = makeRowVector({input});
+    for (const auto& [expression, expected] :
+         std::vector<std::pair<std::string, VectorPtr>>{
+             {"array_sort(c0)", expectedAscending},
+             {"array_sort_desc(c0)", expectedDescending}}) {
+      SCOPED_TRACE(expression);
+      assertEqualVectors(expected, evaluate(expression, data));
+      assertEqualVectors(
+          expected, evaluateSimplified<ArrayVector>(expression, data));
+
+      SelectivityVector rows(2);
+      rows.setValid(0, false);
+      rows.updateBounds();
+      auto result = evaluate(expression, data, rows);
+      assertEqualVectors(expected, result, rows);
+      result->validate();
+      result = evaluateSimplified<ArrayVector>(expression, data, rows);
+      assertEqualVectors(expected, result, rows);
+      result->validate();
+    }
+  };
+
+  test(
+      makeFlatVector<int64_t>({3, 2, 1, 0}),
+      makeArrayVector<int64_t>({{1, 2, 3}, {0, 1, 2}}),
+      makeArrayVector<int64_t>({{3, 2, 1}, {2, 1, 0}}));
+  test(
+      makeArrayVector<int64_t>({{3}, {2}, {1}, {0}}),
+      makeNestedArrayVectorFromJson<int64_t>(
+          {"[[1], [2], [3]]", "[[0], [1], [2]]"}),
+      makeNestedArrayVectorFromJson<int64_t>(
+          {"[[3], [2], [1]]", "[[2], [1], [0]]"}));
+}
+
+TEST_F(ArraySortTest, overlappingRangesWithCaptures) {
+  auto elements =
+      wrapInDictionary(makeIndices({1, 0}), makeFlatVector<int64_t>({2, 1}));
+  auto input = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      makeNulls(4, [](auto row) { return row == 3; }),
+      4,
+      makeIndices({0, 0, 2, 0}),
+      makeIndices({2, 2, 0, 2}),
+      elements);
+  ASSERT_TRUE(input->hasOverlappingRanges());
+
+  auto data = makeRowVector({input, makeFlatVector<int64_t>({0, 3, 0, 0})});
+  auto expected = makeArrayVector<int64_t>({{1, 2}, {2, 1}, {}, {}});
+  expected->setNull(3, true);
+  const std::string expression = "array_sort(c0, x -> abs(x - c1))";
+  assertEqualVectors(expected, evaluate(expression, data));
+  assertEqualVectors(
+      expected, evaluateSimplified<ArrayVector>(expression, data));
+
+  auto encoded = wrapInDictionary(makeIndices({1, 3, 0, 2, 1}), input);
+  auto encodedData =
+      makeRowVector({encoded, makeFlatVector<int64_t>({0, 0, 3, 0, 3})});
+  auto encodedExpected =
+      makeArrayVector<int64_t>({{1, 2}, {}, {2, 1}, {}, {2, 1}});
+  encodedExpected->setNull(1, true);
+  SelectivityVector rows(5);
+  rows.setValid(3, false);
+  rows.updateBounds();
+  assertEqualVectors(
+      encodedExpected, evaluate(expression, encodedData, rows), rows);
+  assertEqualVectors(
+      encodedExpected,
+      evaluateSimplified<ArrayVector>(expression, encodedData, rows),
+      rows);
 }
 
 TEST_F(ArraySortTest, wellFormedVectors) {
