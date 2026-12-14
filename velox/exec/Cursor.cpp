@@ -27,6 +27,7 @@
 
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/future/VeloxPromise.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/exec/BlockingReason.h"
 #include "velox/vector/EncodedVectorCopy.h"
 
@@ -50,11 +51,6 @@ class TaskQueue {
 
   // Publishes the producer count under the lock shared with queue operations.
   void setNumProducers(int32_t numProducers);
-
-  // Must be set before producers start.
-  void setCancellationToken(folly::CancellationToken token) {
-    cancellationToken_ = std::move(token);
-  }
 
   // Adds a batch of rows to the queue and returns kNotBlocked if the
   // producer may continue. Returns kWaitForConsumer if the queue is
@@ -100,13 +96,20 @@ class TaskQueue {
   bool consumerBlocked_{false};
   ContinuePromise consumerPromise_{ContinuePromise::makeEmpty()};
   bool closed_{false};
-  // Defers consumer notifications during task termination.
-  folly::CancellationToken cancellationToken_;
 };
 
 void TaskQueue::setNumProducers(int32_t numProducers) {
   std::lock_guard<std::mutex> lock(mutex_);
   numProducers_ = numProducers;
+}
+
+// Consumer continuations can re-enter the queue, so notify without its mutex.
+void notifyConsumer(ContinuePromise promise) {
+  if (promise.valid()) {
+    common::testutil::TestValue::adjust(
+        "facebook::velox::exec::TaskQueue::notifyConsumer", &promise);
+    promise.setValue();
+  }
 }
 
 exec::BlockingReason TaskQueue::enqueue(
@@ -134,17 +137,12 @@ exec::BlockingReason TaskQueue::enqueue(
       const bool allFinishedOrDrained = numProducers_.has_value() &&
           (producersFinished_ == numProducers_.value() ||
            numDrainedProducers_ == numProducers_.value());
-      // Producer completion also runs during operator closure, before the
-      // driver is removed. Cancellation wakes the consumer after thread exit.
-      if (consumerBlocked_ && allFinishedOrDrained &&
-          !cancellationToken_.isCancellationRequested()) {
+      if (consumerBlocked_ && allFinishedOrDrained) {
         consumerBlocked_ = false;
         wakeConsumer = std::move(consumerPromise_);
       }
     }
-    if (wakeConsumer.valid()) {
-      wakeConsumer.setValue();
-    }
+    notifyConsumer(std::move(wakeConsumer));
     return exec::BlockingReason::kNotBlocked;
   }
 
@@ -162,7 +160,7 @@ exec::BlockingReason TaskQueue::enqueue(
     }
     queue_.push_back(std::move(entry));
     totalBytes_ += bytes;
-    if (consumerBlocked_ && !cancellationToken_.isCancellationRequested()) {
+    if (consumerBlocked_) {
       consumerBlocked_ = false;
       wakeConsumer = std::move(consumerPromise_);
     }
@@ -174,9 +172,7 @@ exec::BlockingReason TaskQueue::enqueue(
       reason = exec::BlockingReason::kWaitForConsumer;
     }
   }
-  if (wakeConsumer.valid()) {
-    wakeConsumer.setValue();
-  }
+  notifyConsumer(std::move(wakeConsumer));
   return reason;
 }
 
@@ -235,27 +231,22 @@ bool TaskQueue::finishDrain() {
 }
 
 void TaskQueue::close() {
-  // Fulfilled after releasing 'mutex_': setValue() may resume a coroutine
-  // consumer inline, which would re-enter the queue and deadlock on 'mutex_'.
+  std::vector<ContinuePromise> unblockProducers;
   ContinuePromise wakeConsumer{ContinuePromise::makeEmpty()};
   {
     std::lock_guard<std::mutex> l(mutex_);
     closed_ = true;
-    // Unblock producers.
-    for (auto& promise : producerUnblockPromises_) {
-      promise.setValue();
-    }
-    producerUnblockPromises_.clear();
+    unblockProducers = std::move(producerUnblockPromises_);
 
-    // Unblock the consumer.
     if (consumerBlocked_) {
       consumerBlocked_ = false;
       wakeConsumer = std::move(consumerPromise_);
     }
   }
-  if (wakeConsumer.valid()) {
-    wakeConsumer.setValue();
+  for (auto& promise : unblockProducers) {
+    promise.setValue();
   }
+  notifyConsumer(std::move(wakeConsumer));
 }
 
 bool TaskQueue::hasNext() {
@@ -340,7 +331,7 @@ class TaskCursorBase : public TaskCursor {
   std::function<std::string()> taskSpillDirectoryCb_;
   std::function<void(Task&)> beforeTaskStart_;
 
-  // Terminal notifications can retain this across inline cursor destruction.
+  // Retained until driver closure when the cursor owns the executor.
   std::shared_ptr<folly::Executor> executor_;
 };
 
@@ -403,34 +394,23 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         params.onObserved,
         params.fixedPointOptions);
 
-    queue_->setCancellationToken(task_->getCancellationToken());
+    // An inline consumer can destroy the cursor on a driver worker. Retain its
+    // executor until driver closure and release it on a different executor.
+    if (executor_) {
+      task_->allDriversClosedFuture()
+          .via(folly::getGlobalCPUExecutor())
+          .thenValue(
+              [executor = executor_](auto) mutable { executor.reset(); });
+    }
 
-    auto executorReleaser = params.queryCtx
-        ? folly::Executor::KeepAlive<>{&folly::InlineExecutor::instance()}
-        : folly::getGlobalCPUExecutor();
-    // An inline consumer waits for driver closure and thread exit in
-    // moveNext(). Task owns this notification, which runs outside its mutex.
-    task_->allDriversClosedFuture()
+    task_->taskCompletionFuture()
         .via(&folly::InlineExecutor::instance())
-        .thenValue(
-            [task = task_.get()](auto) { return task->taskCompletionFuture(); })
         .thenValue([queueHolder,
-                    executorHolder = std::weak_ptr(executor_),
-                    executorReleaser = std::move(executorReleaser),
                     cancellationToken = task_->getCancellationToken()](auto) {
           // Successful completion can leave output queued for the consumer.
           if (cancellationToken.isCancellationRequested()) {
             if (auto queue = queueHolder.lock()) {
-              // Wake consumers before handing off potentially self-joining
-              // executor destruction.
-              auto executor = executorHolder.lock();
               queue->close();
-              if (executor) {
-                executorReleaser->add(
-                    [executor = std::move(executor)]() mutable {
-                      executor.reset();
-                    });
-              }
             }
           }
         });
@@ -540,18 +520,10 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
 
  private:
   void checkTaskError() {
-    if (!task_->error()) {
+    auto error = task_->error();
+    if (!error) {
       return;
     }
-    // Wait for the task to finish (there's a small period of time between
-    // when the error is set on the Task and terminate is called).
-    task_->taskCompletionFuture()
-        .within(std::chrono::microseconds(5'000'000))
-        .wait();
-
-    // Wait for all task drivers to finish to avoid destroying the executor_
-    // before task_ finished using it and causing a crash.
-    waitForTaskDriversToFinish(task_.get());
     // A requested cancellation is not a query failure: surface it as
     // cooperative cancellation (folly::OperationCancelled) so callers can tell
     // a user/deadline stop apart from a genuine error. kAborted keeps its
@@ -559,7 +531,7 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
     if (task_->state() == TaskState::kCanceled) {
       throw folly::OperationCancelled{};
     }
-    std::rethrow_exception(task_->error());
+    std::rethrow_exception(error);
   }
 
   const int32_t maxDrivers_;

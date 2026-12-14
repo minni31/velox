@@ -158,8 +158,7 @@ class CursorTest : public OperatorTestBase {
     resumed = std::move(future)
                   .via(&folly::InlineExecutor::instance())
                   .thenValue([&](auto) {
-                    ASSERT_TRUE(task->allDriversClosedFuture().isReady());
-                    ASSERT_TRUE(task->taskCompletionFuture().isReady());
+                    EXPECT_FALSE(task->allDriversClosedFuture().isReady());
                     destroyCursor();
                   });
 
@@ -175,11 +174,14 @@ class CursorTest : public OperatorTestBase {
       default:
         VELOX_UNREACHABLE();
     }
-    EXPECT_FALSE(resumed.isReady());
+    if (terminalState != TaskState::kFailed) {
+      ASSERT_TRUE(resumed.isReady());
+    }
     releaseDriver.post();
     driverReleased = true;
     ASSERT_TRUE(resumed.wait(kTimeout).isReady());
     std::move(resumed).get();
+    ASSERT_TRUE(task->allDriversClosedFuture().wait(kTimeout));
     EXPECT_EQ(cursor, nullptr);
     EXPECT_EQ(task->state(), terminalState);
     if (terminalState == TaskState::kFailed) {
@@ -231,7 +233,13 @@ TEST_F(CursorTest, asyncMatchesSync) {
   auto syncCursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
   const int64_t syncRows = drainSync(*syncCursor);
 
-  auto asyncCursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
+  folly::ManualExecutor executor;
+  auto params = makeParams(/*serialExecution=*/false);
+  params.queryCtx = core::QueryCtx::create(&executor);
+  auto asyncCursor = TaskCursor::create(params);
+  asyncCursor->start();
+  executor.drain();
+  ASSERT_TRUE(asyncCursor->task()->isFinished());
   EXPECT_EQ(drainAsync(*asyncCursor), syncRows);
 }
 
@@ -371,83 +379,65 @@ TEST_F(CursorTest, errorReleasesBlockedProducer) {
           testing::StrEq("injected task error")));
 }
 
-TEST_F(CursorTest, cancelResumesBlockedConsumerInline) {
-  folly::ManualExecutor executor;
-  auto params = makeParams(/*serialExecution=*/false);
-  params.queryCtx = core::QueryCtx::create(&executor);
-  auto cursor = TaskCursor::create(params);
-  auto cleanup = folly::makeGuard([&] {
-    cursor.reset();
-    executor.drain();
-  });
-
-  ContinueFuture future = ContinueFuture::makeEmpty();
-  ASSERT_FALSE(cursor->moveNext(&future));
-  ASSERT_TRUE(future.valid());
-  auto resumed =
-      std::move(future)
-          .via(&folly::InlineExecutor::instance())
-          .thenValue([cursor = cursor.get()](auto) {
-            ASSERT_TRUE(cursor->task()->allDriversClosedFuture().isReady());
-            ASSERT_TRUE(cursor->task()->taskCompletionFuture().isReady());
-            EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
-          });
-
-  cursor->task()->requestCancel().wait();
-  ASSERT_TRUE(resumed.isReady());
-  std::move(resumed).get();
-}
-
-DEBUG_ONLY_TEST_F(CursorTest, cancelResumesConsumerAfterDriverThreadExit) {
+DEBUG_ONLY_TEST_F(CursorTest, cancelAfterConsumerWakeupSelected) {
   constexpr std::chrono::seconds kTimeout{10};
-  for (const auto* injectionPoint :
-       {"facebook::velox::exec::Driver::runInternal",
-        "facebook::velox::exec::Driver::runInternal::addInput"}) {
-    SCOPED_TRACE(injectionPoint);
-    folly::Baton<> driverEntered;
-    folly::Baton<> releaseDriver;
-    folly::CPUThreadPoolExecutor executor(1);
+  for (const bool withOutput : {false, true}) {
+    SCOPED_TRACE(withOutput);
+    folly::Baton<> startProducing;
+    folly::Baton<> wakeupSelected;
+    folly::Baton<> releaseWakeup;
     auto params = makeParams(/*serialExecution=*/false);
-    params.queryCtx = core::QueryCtx::create(&executor);
+    if (!withOutput) {
+      params.planNode =
+          PlanBuilder().values(std::vector<RowVectorPtr>{}).planNode();
+    }
     auto cursor = TaskCursor::create(params);
+    auto task = cursor->task();
+    auto resumed = folly::Future<folly::Unit>::makeEmpty();
     SCOPED_TESTVALUE_SET(
-        injectionPoint, std::function<void(void*)>([&](void* /*unused*/) {
-          driverEntered.post();
-          releaseDriver.wait();
+        "facebook::velox::exec::Driver::runInternal",
+        std::function<void(void*)>(
+            [&](void* /*unused*/) { startProducing.wait(); }));
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::TaskQueue::notifyConsumer",
+        std::function<void(ContinuePromise*)>([&](ContinuePromise*) {
+          if (driverThreadContext() != nullptr) {
+            wakeupSelected.post();
+            releaseWakeup.wait();
+          }
         }));
-    bool driverReleased{false};
     auto cleanup = folly::makeGuard([&] {
-      cursor->task()->requestCancel();
-      if (!driverReleased) {
-        releaseDriver.post();
+      task->requestCancel();
+      startProducing.post();
+      releaseWakeup.post();
+      if (resumed.valid()) {
+        resumed.wait();
       }
-      executor.join();
       cursor.reset();
+      task->allDriversClosedFuture().wait();
     });
 
     ContinueFuture future = ContinueFuture::makeEmpty();
     ASSERT_FALSE(cursor->moveNext(&future));
     ASSERT_TRUE(future.valid());
-    ASSERT_TRUE(driverEntered.try_wait_for(kTimeout));
-    auto resumed =
-        std::move(future)
-            .via(&folly::InlineExecutor::instance())
-            .thenValue([cursor = cursor.get()](auto) {
-              ASSERT_TRUE(cursor->task()->allDriversClosedFuture().isReady());
-              // An inline retry must not wait for its own driver thread to
-              // exit.
-              ASSERT_TRUE(cursor->task()->taskCompletionFuture().isReady());
-              EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
-            });
+    resumed = std::move(future)
+                  .via(&folly::InlineExecutor::instance())
+                  .thenValue([&](auto) {
+                    EXPECT_FALSE(task->allDriversClosedFuture().isReady());
+                    EXPECT_THROW(cursor->moveNext(), folly::OperationCancelled);
+                    cursor.reset();
+                  });
+    startProducing.post();
+    ASSERT_TRUE(wakeupSelected.try_wait_for(kTimeout));
 
-    auto cancellation = cursor->task()->requestCancel();
+    auto cancellation = task->requestCancel();
     EXPECT_FALSE(cancellation.isReady());
     EXPECT_FALSE(resumed.isReady());
-    releaseDriver.post();
-    driverReleased = true;
-    ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
+    releaseWakeup.post();
     ASSERT_TRUE(resumed.wait(kTimeout).isReady());
     std::move(resumed).get();
+    ASSERT_TRUE(std::move(cancellation).wait(kTimeout));
+    EXPECT_EQ(cursor, nullptr);
   }
 }
 
