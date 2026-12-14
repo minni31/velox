@@ -52,14 +52,15 @@ class HistogramNumericAggregateTest : public AggregationTestBase {
     registerAggregateFunctions("");
   }
 
+  PlanBuilder makePlanBuilder() {
+    return PlanBuilder(pool()).setParseOptions({.parseIntegerAsBigint = false});
+  }
+
   void assertSingle(
       const RowVectorPtr& input,
       const std::string& expression,
       const RowVectorPtr& expected) {
-    parse::ParseOptions options;
-    options.parseIntegerAsBigint = false;
-    auto plan = PlanBuilder()
-                    .setParseOptions(options)
+    auto plan = makePlanBuilder()
                     .values({input})
                     .singleAggregation({}, {expression})
                     .planNode();
@@ -130,16 +131,17 @@ TEST_F(HistogramNumericAggregateTest, doubleResults) {
   auto input = makeRowVector({makeFlatVector<double>({1, 2, 3})});
   auto expected = expectedDouble({{1, 1}, {2, 1}, {3, 1}});
   AggregationTester(*this)
+      .parseOptions({.parseIntegerAsBigint = false})
       .inputs(input)
-      .aggregates({"histogram_numeric(c0, INTEGER '3')"})
+      .aggregates({"histogram_numeric(c0, 3)"})
       .assertResults(expected);
 }
 
 TEST_F(HistogramNumericAggregateTest, sortedAndDistinctConstantNumBins) {
   const auto input = makeRowVector({makeConstant<double>(1, 3)});
   const std::vector<std::pair<std::string, double>> cases{
-      {"histogram_numeric(DISTINCT c0, INTEGER '4')", 1},
-      {"histogram_numeric(c0, INTEGER '4' ORDER BY c0)", 3},
+      {"histogram_numeric(DISTINCT c0, 4)", 1},
+      {"histogram_numeric(c0, 4 ORDER BY c0)", 3},
   };
   for (const auto& [expression, height] : cases) {
     SCOPED_TRACE(expression);
@@ -176,8 +178,9 @@ TEST_F(HistogramNumericAggregateTest, bigintCenterLimitsAndRounding) {
             {std::tuple<int64_t, double>{center, 1}}},
         ROW({{"x", BIGINT()}, {"y", DOUBLE()}}))});
     AggregationTester(*this)
+        .parseOptions({.parseIntegerAsBigint = false})
         .inputs(input)
-        .aggregates({"histogram_numeric(c0, INTEGER '2')"})
+        .aggregates({"histogram_numeric(c0, 2)"})
         .withCompanion()
         .assertResults(expected);
   }
@@ -219,8 +222,9 @@ TEST_F(HistogramNumericAggregateTest, groupedTypedResults) {
     const auto bins =
         makeArrayVector({0, 3}, makeRowVector({"x", "y"}, {centers, heights}));
     const auto expected = makeRowVector({expectedKeys, bins});
-    const std::string expression = "histogram_numeric(c1, INTEGER '3')";
+    const std::string expression = "histogram_numeric(c1, 3)";
     AggregationTester(*this)
+        .parseOptions({.parseIntegerAsBigint = false})
         .inputs(batches)
         .groupBy({"c0"})
         .aggregates({expression})
@@ -232,7 +236,7 @@ TEST_F(HistogramNumericAggregateTest, groupedTypedResults) {
     {
       SCOPED_TRACE("Single with spilling");
       core::PlanNodeId aggregationNodeId;
-      const auto plan = PlanBuilder()
+      const auto plan = makePlanBuilder()
                             .values(batches)
                             .singleAggregation({"c0"}, {expression})
                             .capturePlanNodeId(aggregationNodeId)
@@ -254,7 +258,7 @@ TEST_F(HistogramNumericAggregateTest, groupedTypedResults) {
 
     {
       SCOPED_TRACE("Streaming single");
-      const auto plan = PlanBuilder()
+      const auto plan = makePlanBuilder()
                             .values(batches)
                             .streamingAggregation(
                                 {"c0"},
@@ -270,7 +274,7 @@ TEST_F(HistogramNumericAggregateTest, groupedTypedResults) {
       SCOPED_TRACE(
           fmt::format(
               "Streaming partial + final, intermediate={}", intermediate));
-      PlanBuilder builder;
+      auto builder = makePlanBuilder();
       builder.values(batches).partialStreamingAggregation({"c0"}, {expression});
       if (intermediate) {
         builder.intermediateAggregation();
@@ -291,9 +295,10 @@ TEST_F(HistogramNumericAggregateTest, companions) {
       makeArrayVector({0, 3}, makeRowVector({"x", "y"}, {centers, heights})),
   });
   AggregationTester(*this)
+      .parseOptions({.parseIntegerAsBigint = false})
       .inputs(split(input, 3))
       .groupBy({"c0"})
-      .aggregates({"histogram_numeric(c1, INTEGER '3')"})
+      .aggregates({"histogram_numeric(c1, 3)"})
       .withCompanion()
       .assertResults(expected);
 }
@@ -348,8 +353,9 @@ TEST_F(HistogramNumericAggregateTest, timestampCentersAtMicrosecondLimits) {
           {0},
           makeRowVector({"x", "y"}, {centers, makeFlatVector<double>({1})}))});
       AggregationTester(*this)
+          .parseOptions({.parseIntegerAsBigint = false})
           .inputs(input)
-          .aggregates({"histogram_numeric(c0, INTEGER '2')"})
+          .aggregates({"histogram_numeric(c0, 2)"})
           .withCompanion()
           .assertResults(expected);
     }
@@ -371,11 +377,10 @@ TEST_F(HistogramNumericAggregateTest, rejectsInvalidTimestampInputs) {
     for (const auto& [value, message] : cases) {
       const auto input =
           makeRowVector({makeFlatVector<Timestamp>({value}, type)});
-      const auto plan =
-          PlanBuilder()
-              .values({input})
-              .singleAggregation({}, {"histogram_numeric(c0, INTEGER '2')"})
-              .planNode();
+      const auto plan = makePlanBuilder()
+                            .values({input})
+                            .singleAggregation({}, {"histogram_numeric(c0, 2)"})
+                            .planNode();
       VELOX_ASSERT_USER_THROW(
           AssertQueryBuilder(plan).copyResults(pool()), message);
     }
@@ -408,11 +413,11 @@ TEST_F(HistogramNumericAggregateTest, companionsPreserveEmptyCapacity) {
       if (!masked && input->size() == 3) {
         continue;
       }
-      PlanBuilder builder;
+      auto builder = makePlanBuilder();
       builder.values({input}).project({"c0", "false AS keep"});
       builder.singleAggregation(
           {},
-          {"histogram_numeric_partial(c0, INTEGER '3')"},
+          {"histogram_numeric_partial(c0, 3)"},
           masked ? std::vector<std::string>{"keep"}
                  : std::vector<std::string>{});
       AssertQueryBuilder(builder.planNode()).assertResults(expected);
@@ -432,9 +437,9 @@ TEST_F(HistogramNumericAggregateTest, companionsValidateEmptyNumBins) {
            makeRowVector({makeNullableFlatVector<double>({std::nullopt})}),
        }) {
     SCOPED_TRACE(fmt::format("{} rows", input->size()));
-    for (const auto* numBins : {"INTEGER '1'", "CAST(NULL AS INTEGER)"}) {
+    for (const auto* numBins : {"1", "CAST(NULL AS INTEGER)"}) {
       auto plan =
-          PlanBuilder()
+          makePlanBuilder()
               .values({input})
               .singleAggregation(
                   {},
@@ -442,7 +447,7 @@ TEST_F(HistogramNumericAggregateTest, companionsValidateEmptyNumBins) {
               .planNode();
       VELOX_ASSERT_USER_THROW(
           AssertQueryBuilder(plan).copyResults(pool()),
-          std::string_view(numBins) == "INTEGER '1'"
+          std::string_view(numBins) == "1"
               ? "numBins must be at least 2"
               : "histogram_numeric numBins argument must not be null");
     }
@@ -456,13 +461,14 @@ TEST_F(HistogramNumericAggregateTest, validatesNumBinsWithoutNonNullValues) {
        }) {
     SCOPED_TRACE(input->size());
     AggregationTester(*this)
+        .parseOptions({.parseIntegerAsBigint = false})
         .inputs(input)
-        .aggregates({"histogram_numeric(c0, INTEGER '1')"})
+        .aggregates({"histogram_numeric(c0, 1)"})
         .assertError("numBins must be at least 2");
   }
 }
 
-TEST_F(HistogramNumericAggregateTest, windowTypedNumBins) {
+TEST_F(HistogramNumericAggregateTest, windowConstantNumBins) {
   const auto input = makeRowVector({makeFlatVector<double>({0, 1, 2, 3})});
   const auto expected = makeRowVector({makeArrayVector(
       {0, 1, 3, 5},
@@ -470,30 +476,23 @@ TEST_F(HistogramNumericAggregateTest, windowTypedNumBins) {
           {"x", "y"},
           {makeFlatVector<double>({0, 0, 1, 0, 1.5, 1, 3}),
            makeFlatVector<double>({1, 1, 1, 1, 2, 3, 1})}))});
-  for (const auto* literal : {"INTEGER '2'", "CAST('2' AS INTEGER)"}) {
-    SCOPED_TRACE(literal);
-    const auto plan =
-        PlanBuilder()
-            .values({input})
-            .window({fmt::format(
-                "histogram_numeric(c0, {}) over (order by c0 rows between unbounded preceding and current row)",
-                literal)})
-            .project({"w0"})
-            .planNode();
-    AssertQueryBuilder(plan).assertResults(expected);
-  }
+  const auto plan =
+      makePlanBuilder()
+          .values({input})
+          .window(
+              {"histogram_numeric(c0, 2) over (order by c0 rows between unbounded preceding and current row)"})
+          .project({"w0"})
+          .planNode();
+  AssertQueryBuilder(plan).assertResults(expected);
 }
 
 TEST_F(HistogramNumericAggregateTest, windowEmptyFramesValidateNumBins) {
   auto input = makeRowVector({makeFlatVector<double>({1})});
   auto expected = makeRowVector({BaseVector::createNullConstant(
       ARRAY(ROW({"x", "y"}, DOUBLE())), 1, pool())});
-  parse::ParseOptions options;
-  options.parseIntegerAsBigint = false;
   for (const auto numBins : {1, 2}) {
     auto plan =
-        PlanBuilder()
-            .setParseOptions(options)
+        makePlanBuilder()
             .values({input})
             .window({fmt::format(
                 "histogram_numeric(c0, {}) over (order by c0 rows between 1 preceding and 1 preceding)",
@@ -534,8 +533,6 @@ TEST_F(
 }
 
 TEST_F(HistogramNumericAggregateTest, decimalCentersUnsupported) {
-  parse::ParseOptions options;
-  options.parseIntegerAsBigint = false;
   const core::QueryConfig config({});
   using Step = core::AggregationNode::Step;
   const auto* functionEntry =
@@ -552,10 +549,8 @@ TEST_F(HistogramNumericAggregateTest, decimalCentersUnsupported) {
     auto input =
         makeRowVector({BaseVector::createNullConstant(type, 1, pool())});
     VELOX_ASSERT_USER_THROW(
-        PlanBuilder()
-            .setParseOptions(options)
-            .values({input})
-            .singleAggregation({}, {"histogram_numeric(c0, 2)"}),
+        makePlanBuilder().values({input}).singleAggregation(
+            {}, {"histogram_numeric(c0, 2)"}),
         "Aggregate function signature is not supported");
 
     const TypePtr resultType = ARRAY(ROW({{"x", type}, {"y", DOUBLE()}}));
