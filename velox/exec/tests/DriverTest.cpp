@@ -469,8 +469,7 @@ TEST_F(DriverTest, error) {
   }
   EXPECT_EQ(numRead, 0);
   // Error delivery does not wait for task notifications or driver thread exit.
-  ASSERT_TRUE(stateFutures_.at(0).wait(std::chrono::seconds(1)));
-  std::move(stateFutures_.at(0)).get();
+  std::move(stateFutures_.at(0)).get(std::chrono::seconds(1));
   EXPECT_TRUE(tasks_[0]->taskCompletionFuture().wait(std::chrono::seconds(1)));
   EXPECT_EQ(tasks_[0]->state(), TaskState::kFailed);
 }

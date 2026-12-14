@@ -18,6 +18,7 @@
 
 #include <folly/CancellationToken.h>
 #include <folly/OperationCancelled.h>
+#include <folly/ScopeGuard.h>
 #include <folly/Synchronized.h>
 #include <folly/executors/GlobalExecutor.h>
 #include <folly/executors/InlineExecutor.h>
@@ -103,9 +104,31 @@ void TaskQueue::setNumProducers(int32_t numProducers) {
   numProducers_ = numProducers;
 }
 
+// Tracks nested inline wakeups without retaining either the queue or executor.
+struct ConsumerNotification {
+  const TaskQueue* queue;
+  const ConsumerNotification* previous;
+};
+
+thread_local const ConsumerNotification* consumerNotification{nullptr};
+
+bool isNotifyingConsumer(const TaskQueue* queue) {
+  for (auto* notification = consumerNotification; notification != nullptr;
+       notification = notification->previous) {
+    if (notification->queue == queue) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Consumer continuations can re-enter the queue, so notify without its mutex.
-void notifyConsumer(ContinuePromise promise) {
+void notifyConsumer(const TaskQueue* queue, ContinuePromise promise) {
   if (promise.valid()) {
+    const ConsumerNotification notification{queue, consumerNotification};
+    consumerNotification = &notification;
+    auto guard =
+        folly::makeGuard([&] { consumerNotification = notification.previous; });
     common::testutil::TestValue::adjust(
         "facebook::velox::exec::TaskQueue::notifyConsumer", &promise);
     promise.setValue();
@@ -142,7 +165,7 @@ exec::BlockingReason TaskQueue::enqueue(
         wakeConsumer = std::move(consumerPromise_);
       }
     }
-    notifyConsumer(std::move(wakeConsumer));
+    notifyConsumer(this, std::move(wakeConsumer));
     return exec::BlockingReason::kNotBlocked;
   }
 
@@ -172,7 +195,7 @@ exec::BlockingReason TaskQueue::enqueue(
       reason = exec::BlockingReason::kWaitForConsumer;
     }
   }
-  notifyConsumer(std::move(wakeConsumer));
+  notifyConsumer(this, std::move(wakeConsumer));
   return reason;
 }
 
@@ -246,7 +269,7 @@ void TaskQueue::close() {
   for (auto& promise : unblockProducers) {
     promise.setValue();
   }
-  notifyConsumer(std::move(wakeConsumer));
+  notifyConsumer(this, std::move(wakeConsumer));
 }
 
 bool TaskQueue::hasNext() {
@@ -331,7 +354,8 @@ class TaskCursorBase : public TaskCursor {
   std::function<std::string()> taskSpillDirectoryCb_;
   std::function<void(Task&)> beforeTaskStart_;
 
-  // Retained until driver closure when the cursor owns the executor.
+  // Joins owned workers on ordinary destruction. Reentrant destruction hands
+  // ownership off before reaching the base destructor.
   std::shared_ptr<folly::Executor> executor_;
 };
 
@@ -394,15 +418,6 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
         params.onObserved,
         params.fixedPointOptions);
 
-    // An inline consumer can destroy the cursor on a driver worker. Retain its
-    // executor until driver closure and release it on a different executor.
-    if (executor_) {
-      task_->allDriversClosedFuture()
-          .via(folly::getGlobalCPUExecutor())
-          .thenValue(
-              [executor = executor_](auto) mutable { executor.reset(); });
-    }
-
     task_->taskCompletionFuture()
         .via(&folly::InlineExecutor::instance())
         .thenValue([queueHolder,
@@ -421,6 +436,19 @@ class MultiThreadedTaskCursor : public TaskCursorBase {
   }
 
   ~MultiThreadedTaskCursor() override {
+    const auto* driverContext = driverThreadContext();
+    const bool onOwnedWorker = driverContext != nullptr &&
+        driverContext->driverCtx()->task->queryCtx()->executor() ==
+            executor_.get();
+    if (executor_ && (onOwnedWorker || isNotifyingConsumer(queue_.get()))) {
+      // Joining here would wait for this worker or for the termination
+      // notification whose inline consumer is destroying the cursor.
+      task_->allDriversClosedFuture()
+          .via(folly::getGlobalCPUExecutor())
+          .thenValue([executor = std::move(executor_)](auto) mutable {
+            executor.reset();
+          });
+    }
     queue_->close();
     if (task_ && !atEnd_) {
       task_->requestCancel();
