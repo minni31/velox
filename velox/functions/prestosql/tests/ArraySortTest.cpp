@@ -509,7 +509,7 @@ TEST_F(ArraySortTest, overlappingRanges) {
       SCOPED_TRACE(expression);
       assertEqualVectors(expected, evaluate(expression, data));
       assertEqualVectors(
-          expected, evaluateSimplified<ArrayVector>(expression, data));
+          expected, evaluateSimplified<BaseVector>(expression, data));
 
       SelectivityVector rows(2);
       rows.setValid(0, false);
@@ -517,7 +517,7 @@ TEST_F(ArraySortTest, overlappingRanges) {
       auto result = evaluate(expression, data, rows);
       assertEqualVectors(expected, result, rows);
       result->validate();
-      result = evaluateSimplified<ArrayVector>(expression, data, rows);
+      result = evaluateSimplified<BaseVector>(expression, data, rows);
       assertEqualVectors(expected, result, rows);
       result->validate();
     }
@@ -554,7 +554,7 @@ TEST_F(ArraySortTest, overlappingRangesWithCaptures) {
   const std::string expression = "array_sort(c0, x -> abs(x - c1))";
   assertEqualVectors(expected, evaluate(expression, data));
   assertEqualVectors(
-      expected, evaluateSimplified<ArrayVector>(expression, data));
+      expected, evaluateSimplified<BaseVector>(expression, data));
 
   auto encoded = wrapInDictionary(makeIndices({1, 3, 0, 2, 1}), input);
   auto encodedData =
@@ -569,7 +569,7 @@ TEST_F(ArraySortTest, overlappingRangesWithCaptures) {
       encodedExpected, evaluate(expression, encodedData, rows), rows);
   assertEqualVectors(
       encodedExpected,
-      evaluateSimplified<ArrayVector>(expression, encodedData, rows),
+      evaluateSimplified<BaseVector>(expression, encodedData, rows),
       rows);
 }
 

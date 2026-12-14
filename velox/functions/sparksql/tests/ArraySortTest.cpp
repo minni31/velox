@@ -190,7 +190,7 @@ TEST_F(ArraySortTest, overlappingRanges) {
     SCOPED_TRACE(expression);
     assertEqualVectors(expected, evaluate(expression, data));
     assertEqualVectors(
-        expected, evaluateSimplified<ArrayVector>(expression, data));
+        expected, evaluateSimplified<BaseVector>(expression, data));
   }
 }
 
@@ -208,7 +208,7 @@ TEST_F(ArraySortTest, overlappingRangesWithCaptures) {
   const std::string expression = "array_sort(c0, x -> abs(subtract(x, c1)))";
   assertEqualVectors(expected, evaluate(expression, data));
   assertEqualVectors(
-      expected, evaluateSimplified<ArrayVector>(expression, data));
+      expected, evaluateSimplified<BaseVector>(expression, data));
 }
 
 TEST_F(ArraySortTest, lambda) {
