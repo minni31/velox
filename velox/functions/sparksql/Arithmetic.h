@@ -153,9 +153,10 @@ struct IntegralRoundFunction {
         return Status::UserError();
       }
       return Status::UserError(
-          "Arithmetic overflow: round({}, {})",
-          static_cast<int64_t>(value),
-          scale);
+                 "Arithmetic overflow: round({}, {})",
+                 static_cast<int64_t>(value),
+                 scale)
+          .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
     }
 
     // Unsigned conversion followed by bit_cast gives Java's two's-complement
@@ -188,7 +189,9 @@ struct AbsFunction {
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: abs({})", a);
+          return Status::UserError("Arithmetic overflow: abs({})", a)
+              .withErrorCode(
+                  std::string(spark_error_code::kArithmeticOverflow));
         }
         // In ANSI off mode, returns the same negative minimum value.
         result = a;
@@ -221,7 +224,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -244,7 +247,7 @@ struct RemainderFunction {
   call(TInput& result, const TInput a, const TInput n) {
     if (UNLIKELY(n == 0)) {
       if (ansiEnabled_) {
-        VELOX_USER_FAIL("Division by zero");
+        SPARK_USER_FAIL(kRemainderByZero, "Division by zero");
       }
       return false;
     }
@@ -314,11 +317,11 @@ struct UnaryMinusFunction {
       const TInput* /*a*/) {
     VELOX_DCHECK(!inputTypes.empty());
     const auto& inputType = inputTypes.front();
+    isInterval_ =
+        inputType->isIntervalDayTime() || inputType->isIntervalYearMonth();
     // Spark's ANSI interval types always use exact arithmetic, independent of
     // spark.sql.ansi.enabled.
-    failOnError_ = inputType->isIntervalDayTime() ||
-        inputType->isIntervalYearMonth() ||
-        SparkQueryConfig{config}.ansiEnabled();
+    failOnError_ = isInterval_ || SparkQueryConfig{config}.ansiEnabled();
   }
 
   template <typename TInput>
@@ -329,7 +332,13 @@ struct UnaryMinusFunction {
           if (threadSkipErrorDetails()) {
             return Status::UserError();
           }
-          return Status::UserError("Arithmetic overflow: -({})", a);
+          return Status::UserError("Arithmetic overflow: -({})", a)
+              .withErrorCode(
+                  std::string(
+                      isInterval_
+                          ? spark_error_code::
+                                kIntervalArithmeticOverflowWithoutSuggestion
+                          : spark_error_code::kArithmeticOverflow));
         }
         // In non-ANSI mode, return the minimum value unchanged.
         result = a;
@@ -341,6 +350,10 @@ struct UnaryMinusFunction {
   }
 
  private:
+  // True for DAY TO SECOND and YEAR TO MONTH intervals. Their overflow always
+  // fails, and Spark reports it as INTERVAL_ARITHMETIC_OVERFLOW instead of
+  // ARITHMETIC_OVERFLOW.
+  bool isInterval_ = false;
   bool failOnError_ = false;
 };
 
@@ -406,8 +419,8 @@ FOLLY_ALWAYS_INLINE Status doubleToInt64(
     if (threadSkipErrorDetails()) {
       return Status::UserError();
     }
-    return Status::UserError(
-        "Arithmetic overflow: {}({})", functionName, value);
+    return Status::UserError("Arithmetic overflow: {}({})", functionName, value)
+        .withErrorCode(std::string(spark_error_code::kArithmeticOverflow));
   }
   result = safeDoubleToInt64(value);
   return Status::OK();
