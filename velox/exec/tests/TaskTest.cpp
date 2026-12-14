@@ -1658,7 +1658,6 @@ TEST_F(TaskTest, testTerminateDeadlock) {
 
   CursorParameters params;
   params.maxDrivers = 2;
-  params.queryCtx = core::QueryCtx::create(driverExecutor_.get());
   params.planNode =
       builder.newPlan()
           .addNode([&leftNode, &rightNode, &kSlowJoinBuildDelaySeconds](
@@ -1674,23 +1673,18 @@ TEST_F(TaskTest, testTerminateDeadlock) {
 
   auto cursor = TaskCursor::create(params);
 
-  auto abortFuture = folly::via(
-                         driverExecutor_.get(),
-                         [task = cursor->task(), kTaskAbortDelaySeconds]() {
-                           // Abort on another thread while moveNext() waits for
-                           // join output.
-                           std::this_thread::sleep_for(
-                               std::chrono::seconds(kTaskAbortDelaySeconds));
-                           return task->requestAbort();
-                         })
-                         .within(std::chrono::seconds(kMaxErrorTimeSeconds));
+  folly::via(cursor->task()->queryCtx()->executor(), [&]() {
+    // We abort after all but last join bridges finish execution. We do this
+    // in another thread because cursor->moveNext() will block.
+    std::this_thread::sleep_for(std::chrono::seconds(kTaskAbortDelaySeconds));
+    cursor->task()->requestAbort();
+  }).onTimeout(std::chrono::seconds(kMaxErrorTimeSeconds), [&]() {
+    // Task should be aborted by now. If it ever comes here, it is likely due
+    // to a deadlock.
+    ASSERT_TRUE(false);
+  });
 
   VELOX_ASSERT_THROW(cursor->moveNext(), "Aborted for external error");
-  std::move(abortFuture).get();
-  ASSERT_TRUE(cursor->task()->allDriversClosedFuture().wait(
-      std::chrono::seconds(kMaxErrorTimeSeconds)));
-  // Closed drivers can still be retained by callbacks unwinding on workers.
-  driverExecutor_->join();
 
   // There should be some Drivers closed by the Task due to termination.
   // They also should all be empty, otherwise we have zombie Drivers.

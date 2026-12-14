@@ -139,11 +139,6 @@ struct CursorParameters {
 /// Abstract interface for iterating over query results. TaskCursor manages
 /// task execution and provides batch-level access to output vectors.
 ///
-/// Parallel cursors join their owned executor on destruction, except when
-/// destroyed from an inline consumer notification or their own driver worker.
-/// These reentrant cases finish cleanup asynchronously; caller-owned memory
-/// pools must outlive the task and any retained results.
-///
 /// Example usage:
 /// @code
 ///
@@ -185,10 +180,10 @@ class TaskCursor {
   ///    A completed drain boundary also returns false with an invalid future;
   ///    this protocol does not distinguish it from end-of-stream.
   ///    Honors task cancellation (requestCancel()) by surfacing the task error
-  ///    on a subsequent call (parallel and serial cursors alike). Reporting a
-  ///    task error does not wait for its drivers to close. Use
-  ///    task()->allDriversClosedFuture() when complete operator stats are
-  ///    needed.
+  ///    on a subsequent call (parallel and serial cursors alike). The error
+  ///    path is the one exception to "does not block": before rethrowing, the
+  ///    call waits (bounded) for the task to terminate and its drivers to
+  ///    finish, so the executor outlives the drivers still using it.
   ///
   /// Single-consumer protocol: when a non-null call hands back a valid future,
   /// the caller must wait on it before issuing the next moveNext(&future) call.
