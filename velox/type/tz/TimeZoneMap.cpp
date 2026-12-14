@@ -409,12 +409,16 @@ std::string getName(
 
 void validateRange(time_point<std::chrono::seconds> timePoint) {
   const auto status = tryValidateRange(timePoint);
-  VELOX_USER_CHECK(status.ok(), "{}", status.message());
+  if (!status.ok()) {
+    VELOX_USER_FAIL("{}", status.message());
+  }
 }
 
 void validateRange(time_point<std::chrono::milliseconds> timePoint) {
   const auto status = tryValidateRange(timePoint);
-  VELOX_USER_CHECK(status.ok(), "{}", status.message());
+  if (!status.ok()) {
+    VELOX_USER_FAIL("{}", status.message());
+  }
 }
 
 std::string getTimeZoneName(int64_t timeZoneID) {
@@ -570,7 +574,9 @@ TimeZone::seconds TimeZone::toLocalChecked(TimeZone::seconds timestamp) const {
 TimeZone::seconds TimeZone::toSysChecked(TimeZone::seconds timestamp) const {
   try {
     const auto result = tryToSys(timestamp, tz_, offset_);
-    VELOX_USER_CHECK(result.hasValue(), "{}", result.error().message());
+    if (!result.hasValue()) {
+      VELOX_USER_FAIL("{}", result.error().message());
+    }
     return result.value();
   } catch (const std::invalid_argument& error) {
     // Invalid argument means we hit a conversion not supported by
