@@ -16,6 +16,7 @@
 
 #include <functional>
 
+#include <fmt/format.h>
 #include <gmock/gmock.h>
 #include "velox/common/base/VeloxException.h"
 #include "velox/common/base/tests/GTestUtils.h"
@@ -314,20 +315,52 @@ TEST(DateTimeUtilTest, fromTimestampString) {
       parseTimestamp("2000-01-01T12:21:56", TimestampParseMode::kIso8601));
 }
 
+TEST(DateTimeUtilTest, oversizedYear) {
+  for (const std::string date :
+       {"2500000000-01-01",
+        "-2147483648-01-01",
+        "+2773581570-01-01",
+        "999999999999999999999-01-01"}) {
+    SCOPED_TRACE(date);
+    const auto parsedDate =
+        fromDateString(date.data(), date.size(), ParseMode::kPrestoCast);
+    ASSERT_TRUE(parsedDate.hasError());
+    EXPECT_TRUE(parsedDate.error().isUserError());
+    EXPECT_EQ(
+        parsedDate.error().message(),
+        fmt::format(
+            "Unable to parse date value: \"{}\". "
+            "Valid date string pattern is (YYYY-MM-DD), "
+            "and can be prefixed with [+-]",
+            date));
+
+    const auto timestamp = date + " 00:00:00";
+    const auto parsedTimestamp = fromTimestampString(
+        timestamp.data(), timestamp.size(), TimestampParseMode::kPrestoCast);
+    ASSERT_TRUE(parsedTimestamp.hasError());
+    EXPECT_TRUE(parsedTimestamp.error().isUserError());
+    EXPECT_EQ(
+        parsedTimestamp.error().message(),
+        fmt::format(
+            "Unable to parse timestamp value: \"{}\", "
+            "expected format is (YYYY-MM-DD HH:MM:SS[.MS])",
+            timestamp));
+  }
+}
+
 TEST(DateTimeUtilTest, fromTimestampStringInvalid) {
   const std::string_view parserError = "Unable to parse timestamp value: ";
-  const std::string_view overflowError = "integer overflow: ";
   const std::string_view timezoneError = "Unknown timezone value: ";
 
   // Needs at least a date.
   VELOX_ASSERT_THROW(parseTimestamp(""), parserError);
   VELOX_ASSERT_THROW(parseTimestamp("00:00:00"), parserError);
 
-  // Integer overflow during timestamp parsing.
+  // Years outside the supported range are parse errors.
   VELOX_ASSERT_THROW(
-      parseTimestamp("2773581570-01-01 00:00:00-asd"), overflowError);
+      parseTimestamp("2773581570-01-01 00:00:00-asd"), parserError);
   VELOX_ASSERT_THROW(
-      parseTimestamp("-2147483648-01-01 00:00:00-asd"), overflowError);
+      parseTimestamp("-2147483648-01-01 00:00:00-asd"), parserError);
 
   // Unexpected timezone definition.
   VELOX_ASSERT_THROW(parseTimestamp("1970-01-01 00:00:00     a"), parserError);
