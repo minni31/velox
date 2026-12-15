@@ -15,13 +15,9 @@
  */
 #include "velox/functions/sparksql/Hash.h"
 
-#include <folly/CPortability.h>
-#include <folly/lang/Bits.h>
-
 #include "velox/expression/DecodedArgs.h"
-#include "velox/functions/lib/Murmur3Hash32Base.h"
+#include "velox/functions/sparksql/Murmur3Hash.h"
 #include "velox/functions/sparksql/XxHash64.h"
-#include "velox/type/DecimalUtil.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::functions::sparksql {
@@ -331,72 +327,6 @@ void applyWithType(
     });
   }
 }
-
-// Derived from
-// src/main/java/org/apache/spark/unsafe/hash/Murmur3_x86_32.java.
-//
-// Spark's Murmur3 seems slightly different from the original from Austin
-// Appleby: in particular the fmix function's first line is different. The
-// original can be found here:
-// https://github.com/aappleby/smhasher/blob/master/src/MurmurHash3.cpp
-//
-// Signed integer types have been remapped to unsigned types (as in the
-// original) to avoid undefined signed integer overflow and sign extension.
-
-class Murmur3Hash final : public Murmur3Hash32Base {
- public:
-  using SeedType = int32_t;
-  using ReturnType = int32_t;
-
-  static uint32_t hashInt32(int32_t input, uint32_t seed) {
-    uint32_t k1 = mixK1(input);
-    uint32_t h1 = mixH1(seed, k1);
-    return fmix(h1, 4);
-  }
-
-  FOLLY_ALWAYS_INLINE static uint32_t hashInt64(int64_t input, uint32_t seed) {
-    return Murmur3Hash32Base::hashInt64(input, seed);
-  }
-
-  // Floating point numbers are hashed as if they are integers, with
-  // -0f defined to have the same output as +0f.
-  static uint32_t hashFloat(float input, uint32_t seed) {
-    return hashInt32(
-        input == -0.f ? 0 : *reinterpret_cast<uint32_t*>(&input), seed);
-  }
-
-  static uint32_t hashDouble(double input, uint32_t seed) {
-    return hashInt64(
-        input == -0. ? 0 : *reinterpret_cast<uint64_t*>(&input), seed);
-  }
-
-  // Spark also has an hashUnsafeBytes2 function, but it was not used at the
-  // time of implementation.
-  static uint32_t hashBytes(const StringView& input, uint32_t seed) {
-    const char* i = input.data();
-    const char* const end = input.data() + input.size();
-    uint32_t h1 = seed;
-    for (; i <= end - 4; i += 4) {
-      h1 = mixH1(h1, mixK1(folly::loadUnaligned<uint32_t>(i)));
-    }
-    for (; i != end; ++i) {
-      // Preserve Spark's signed-byte semantics when plain char is unsigned:
-      // 0x80 must become 0xffffff80, not 0x00000080, before mixing.
-      h1 = mixH1(h1, mixK1(static_cast<int8_t>(*i)));
-    }
-    return fmix(h1, input.size());
-  }
-
-  static uint32_t hashLongDecimal(int128_t input, uint32_t seed) {
-    char out[sizeof(int128_t)];
-    int32_t length = DecimalUtil::toByteArray(input, out);
-    return hashBytes(StringView(out, length), seed);
-  }
-
-  static uint32_t hashTimestamp(Timestamp input, uint32_t seed) {
-    return hashInt64(input.toMicros(), seed);
-  }
-};
 
 class Murmur3HashFunction final : public exec::VectorFunction {
  public:
