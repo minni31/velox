@@ -36,6 +36,7 @@
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/lib/aggregates/tests/utils/AggregationTestBase.h"
+#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/sparksql/aggregates/HistogramNumericAggregate.h"
 #include "velox/functions/sparksql/aggregates/Register.h"
 
@@ -286,6 +287,16 @@ TEST_F(HistogramNumericAggregateTest, groupedTypedResults) {
 }
 
 TEST_F(HistogramNumericAggregateTest, companions) {
+  const std::string prefix = "histogram_test.";
+  registerHistogramNumericAggregates(
+      prefix + "prefix_only_",
+      /*withCompanionFunctions=*/true,
+      /*overwrite=*/true);
+  prestosql::registerArithmeticFunctions(prefix);
+  prestosql::registerComparisonFunctions(prefix);
+  ASSERT_FALSE(
+      exec::getAggregateFunctionSignatures("prefix_only_histogram_numeric")
+          .has_value());
   const auto centers = makeFlatVector<int32_t>({-2, 1, 4, 10, 20, 30});
   const auto input =
       makeRowVector({makeFlatVector<int32_t>({0, 0, 0, 1, 1, 1}), centers});
@@ -294,13 +305,23 @@ TEST_F(HistogramNumericAggregateTest, companions) {
       makeFlatVector<int32_t>({0, 1}),
       makeArrayVector({0, 3}, makeRowVector({"x", "y"}, {centers, heights})),
   });
-  AggregationTester(*this)
-      .parseOptions({.parseIntegerAsBigint = false})
-      .inputs(split(input, 3))
-      .groupBy({"c0"})
-      .aggregates({"histogram_numeric(c1, 3)"})
-      .withCompanion()
-      .assertResults(expected);
+  for (const auto& [functionPrefix, functionName] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"", "histogram_numeric"},
+           {prefix, "prefix_only_histogram_numeric"},
+       }) {
+    SCOPED_TRACE(functionPrefix);
+    AggregationTester(*this)
+        .parseOptions({
+            .parseIntegerAsBigint = false,
+            .functionPrefix = functionPrefix,
+        })
+        .inputs(split(input, 3))
+        .groupBy({"c0"})
+        .aggregates({fmt::format("{}(c1, 3)", functionName)})
+        .withCompanion()
+        .assertResults(expected);
+  }
 }
 
 TEST_F(HistogramNumericAggregateTest, trimmingNarrowsIntegralCenters) {

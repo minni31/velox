@@ -253,10 +253,14 @@ std::string getExtractFunctionNameWithSuffix(
   VELOX_UNREACHABLE("Could not find a function bound to argTypes.");
 }
 
-// Companion suffixes can contain multi-word type names.
-std::string quoteFunctionName(const std::string& name) {
+// Companion suffixes can contain multi-word type names. The parser reapplies
+// the configured prefix.
+std::string quoteFunctionName(
+    const std::string& name,
+    std::string_view functionPrefix) {
+  VELOX_CHECK(name.starts_with(functionPrefix));
   std::ostringstream out;
-  out << std::quoted(name, '"', '"');
+  out << std::quoted(name.substr(functionPrefix.size()), '"', '"');
   return out.str();
 }
 
@@ -268,17 +272,20 @@ CompanionFunctions getCompanionAggregates(
     const exec::CompanionFunctionSignatureMap& companionFunctions,
     const std::string& functionName,
     const std::string& aggregateArgs,
-    const std::vector<TypePtr>& argTypes) {
+    const std::vector<TypePtr>& argTypes,
+    std::string_view functionPrefix) {
   VELOX_CHECK_EQ(companionFunctions.partial.size(), 1);
   auto partialAggregate = fmt::format(
       "{}({})",
-      quoteFunctionName(companionFunctions.partial.front().functionName),
+      quoteFunctionName(
+          companionFunctions.partial.front().functionName, functionPrefix),
       aggregateArgs);
 
   VELOX_CHECK_EQ(companionFunctions.merge.size(), 1);
   auto mergeAggregate = fmt::format(
       "{}(a{})",
-      quoteFunctionName(companionFunctions.merge.front().functionName),
+      quoteFunctionName(
+          companionFunctions.merge.front().functionName, functionPrefix),
       index);
 
   // Construct the merge_extract expression. Rename the result of the expression
@@ -288,7 +295,9 @@ CompanionFunctions getCompanionAggregates(
   if (companionFunctions.mergeExtract.size() == 1) {
     mergeExtractExpression = fmt::format(
         "{0}(a{1}) as a{1}",
-        quoteFunctionName(companionFunctions.mergeExtract.front().functionName),
+        quoteFunctionName(
+            companionFunctions.mergeExtract.front().functionName,
+            functionPrefix),
         index);
   } else {
     VELOX_CHECK_GT(companionFunctions.mergeExtract.size(), 1);
@@ -296,7 +305,7 @@ CompanionFunctions getCompanionAggregates(
         getMergeExtractFunctionNameWithSuffix(functionName, argTypes);
     mergeExtractExpression = fmt::format(
         "{0}(a{1}) as a{1}",
-        quoteFunctionName(mergeExtractFunctionName),
+        quoteFunctionName(mergeExtractFunctionName, functionPrefix),
         index);
   }
 
@@ -305,14 +314,17 @@ CompanionFunctions getCompanionAggregates(
   if (companionFunctions.extract.size() == 1) {
     extractExpression = fmt::format(
         "{0}(a{1}) as a{1}",
-        quoteFunctionName(companionFunctions.extract.front().functionName),
+        quoteFunctionName(
+            companionFunctions.extract.front().functionName, functionPrefix),
         index);
   } else {
     VELOX_CHECK_GT(companionFunctions.extract.size(), 1);
     auto extractFunctionName =
         getExtractFunctionNameWithSuffix(functionName, argTypes);
     extractExpression = fmt::format(
-        "{0}(a{1}) as a{1}", quoteFunctionName(extractFunctionName), index);
+        "{0}(a{1}) as a{1}",
+        quoteFunctionName(extractFunctionName, functionPrefix),
+        index);
   }
   return CompanionFunctions{
       partialAggregate,
@@ -321,21 +333,17 @@ CompanionFunctions getCompanionAggregates(
       extractExpression};
 }
 
-// Given a list of aggregation expressions, e.g., {"avg(c0)"}, return a list of
-// aggregate function names and a list of arguments in these expressions, e.g.,
-// {{"avg"}, {"c0"}}.
-std::tuple<std::vector<std::string>, std::vector<std::string>>
-getFunctionNamesAndArgs(const std::vector<std::string>& aggregates) {
-  std::vector<std::string> functionNames;
+// Returns the SQL arguments of each aggregate expression.
+std::vector<std::string> getAggregateArgs(
+    const std::vector<std::string>& aggregates) {
   std::vector<std::string> aggregateArgs;
   for (const auto& aggregate : aggregates) {
     std::vector<std::string> tokens;
     folly::split('(', aggregate, tokens);
     VELOX_CHECK_EQ(tokens.size(), 2);
-    functionNames.push_back(tokens[0]);
     aggregateArgs.push_back(tokens[1].substr(0, tokens[1].find(')')));
   }
-  return std::make_pair(functionNames, aggregateArgs);
+  return aggregateArgs;
 }
 
 // Given a list of aggregation expressions, e.g., {"avg(c0)",
@@ -519,7 +527,8 @@ struct AggregationTestBase::CompanionPlanInputs {
       const std::function<void(PlanBuilder&)>& makeSource,
       const std::vector<std::string>& groupingKeys,
       const std::vector<std::string>& aggregates,
-      const std::vector<std::vector<TypePtr>>& aggregatesArgTypes) {
+      const std::vector<core::AggregationNode::Aggregate>& parsedAggregates,
+      std::string_view functionPrefix) {
     CompanionPlanInputs inputs;
     inputs.data = data;
     inputs.makeSource = makeSource;
@@ -529,18 +538,22 @@ struct AggregationTestBase::CompanionPlanInputs {
     inputs.aggregates = aggregates;
     inputs.extractExpressions = groupingKeys;
 
-    auto [functionNames, aggregateArgs] = getFunctionNamesAndArgs(aggregates);
-    for (size_t i = 0, size = functionNames.size(); i < size; ++i) {
+    const auto aggregateArgs = getAggregateArgs(aggregates);
+    VELOX_CHECK_EQ(aggregateArgs.size(), parsedAggregates.size());
+    for (size_t i = 0; i < parsedAggregates.size(); ++i) {
+      const auto& functionName = parsedAggregates[i].call->name();
+      inputs.functionNames.push_back(functionName);
       const auto& companionSignatures =
-          exec::getCompanionFunctionSignatures(functionNames[i]);
+          exec::getCompanionFunctionSignatures(functionName);
       VELOX_CHECK(companionSignatures.has_value());
 
       const auto& companionFunctions = getCompanionAggregates(
           i,
           *companionSignatures,
-          functionNames[i],
+          functionName,
           aggregateArgs[i],
-          aggregatesArgTypes[i]);
+          parsedAggregates[i].rawInputTypes,
+          functionPrefix);
       inputs.partialAggregates.push_back(companionFunctions.partialFunction);
       inputs.mergeAggregates.push_back(companionFunctions.mergeFunction);
       inputs.mergeExtractAggregates.push_back(
@@ -558,6 +571,8 @@ struct AggregationTestBase::CompanionPlanInputs {
   // 'groupingKeys' followed by k0, for the steps that compute partial states.
   std::vector<std::string> partialGroupingKeys;
   std::vector<std::string> aggregates;
+  // Resolved aggregate names, including the configured prefix.
+  std::vector<std::string> functionNames;
   // One companion per aggregate.
   std::vector<std::string> partialAggregates;
   std::vector<std::string> mergeAggregates;
@@ -812,10 +827,8 @@ void AggregationTestBase::testCompanionMergeExtract(
     assertResults(queryBuilder);
   }
 
-  const auto functionNames =
-      std::get<0>(getFunctionNamesAndArgs(inputs.aggregates));
   bool allFunctionsIgnoreNullInputs{true};
-  for (const auto& functionName : functionNames) {
+  for (const auto& functionName : inputs.functionNames) {
     const auto* functionEntry = exec::getAggregateFunctionEntry(functionName);
     VELOX_CHECK_NOT_NULL(functionEntry);
     if (!functionEntry->metadata.ignoreNullInputs) {
@@ -2079,7 +2092,8 @@ void AggregationTestBase::AggregationTester::run(
         },
         groupingKeys_,
         aggregates_,
-        aggregateArgTypes());
+        parseAggregates(),
+        parseOptions_.functionPrefix);
     if (companionPlans_ == CompanionPlans::kAll) {
       test_.testCompanionExtract(
           companionInputs,
@@ -2103,20 +2117,15 @@ void AggregationTestBase::AggregationTester::addSource(
   }
 }
 
-std::vector<std::vector<TypePtr>>
-AggregationTestBase::AggregationTester::aggregateArgTypes() const {
+std::vector<core::AggregationNode::Aggregate>
+AggregationTestBase::AggregationTester::parseAggregates() const {
   auto builder = test_.makePlanBuilder(parseOptions_);
   addSource(builder);
   builder.singleAggregation(groupingKeys_, aggregates_);
   const auto& aggregationNode =
       dynamic_cast<const core::AggregationNode&>(*builder.planNode());
 
-  std::vector<std::vector<TypePtr>> argTypes;
-  argTypes.reserve(aggregationNode.aggregates().size());
-  for (const auto& aggregate : aggregationNode.aggregates()) {
-    argTypes.push_back(aggregate.rawInputTypes);
-  }
-  return argTypes;
+  return aggregationNode.aggregates();
 }
 
 uint32_t aggregateAndReadRowSize(

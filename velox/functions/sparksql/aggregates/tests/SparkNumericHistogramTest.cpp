@@ -218,13 +218,13 @@ TEST_F(SparkNumericHistogramTest, duplicateMidpointAfterMerge) {
 }
 
 TEST_F(SparkNumericHistogramTest, stableJavaOrderMerge) {
-  const auto nan1 = std::bit_cast<double>(0xfff8000000000001ULL);
-  const auto nan2 = std::bit_cast<double>(0x7ff8000000000002ULL);
+  const auto destinationNan = std::bit_cast<double>(0xfff8000000000001ULL);
+  const auto sourceNan = std::bit_cast<double>(0x7ff8000000000002ULL);
   SparkNumericHistogram histogram(&allocator_);
   histogram.mergeSerialized(
-      payload(16, {{nan1, 1}, {0.0, 2}, {2, 3}, {-0.0, 4}, {2, 5}}));
-  histogram.mergeSerialized(
-      payload(16, {{nan2, 6}, {-0.0, 7}, {2, 8}, {0.0, 9}, {-kInfinity, 10}}));
+      payload(16, {{destinationNan, 1}, {0.0, 2}, {2, 3}, {-0.0, 4}, {2, 5}}));
+  histogram.mergeSerialized(payload(
+      16, {{sourceNan, 6}, {-0.0, 7}, {2, 8}, {0.0, 9}, {-kInfinity, 10}}));
   assertBins(
       histogram,
       {{-kInfinity, 10},
@@ -235,8 +235,8 @@ TEST_F(SparkNumericHistogramTest, stableJavaOrderMerge) {
        {2, 3},
        {2, 5},
        {2, 8},
-       {nan1, 1},
-       {nan2, 6}});
+       {destinationNan, 1},
+       {sourceNan, 6}});
 }
 
 TEST_F(SparkNumericHistogramTest, emptyDestinationRetainsSourceOrder) {

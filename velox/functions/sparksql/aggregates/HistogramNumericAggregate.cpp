@@ -105,7 +105,12 @@ TypePtr resultCenterType(const TypePtr& resultType) {
       resultType->toString());
   const auto& rowType = resultType->childAt(0);
   VELOX_USER_CHECK(
-      rowType->isRow() && rowType->size() == 2,
+      rowType->isRow(),
+      "histogram_numeric result must be ARRAY(ROW(x, y)): {}",
+      resultType->toString());
+  VELOX_USER_CHECK_EQ(
+      rowType->size(),
+      2,
       "histogram_numeric result must be ARRAY(ROW(x, y)): {}",
       resultType->toString());
   const auto& resultRowType = rowType->asRow();

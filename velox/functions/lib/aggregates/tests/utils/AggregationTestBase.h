@@ -176,9 +176,8 @@ class AggregationTestBase : public exec::test::OperatorTestBase {
     // Adds the input and the pre-aggregation nodes to 'builder'.
     void addSource(exec::test::PlanBuilder& builder) const;
 
-    // Returns the argument types of each aggregate, as the aggregation over the
-    // input resolves them.
-    std::vector<std::vector<TypePtr>> aggregateArgTypes() const;
+    // Resolves aggregate calls against this check's input and parse options.
+    std::vector<core::AggregationNode::Aggregate> parseAggregates() const;
 
     AggregationTestBase& test_;
     std::vector<RowVectorPtr> inputs_;
