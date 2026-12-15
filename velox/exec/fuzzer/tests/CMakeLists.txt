@@ -33,6 +33,7 @@ target_link_libraries(
   aggregation_fuzzer_runner_test
   velox_aggregation_fuzzer
   velox_aggregates
+  GTest::gmock
   GTest::gtest
   GTest::gtest_main
 )

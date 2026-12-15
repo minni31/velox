@@ -15,6 +15,9 @@
  */
 
 #include "velox/exec/fuzzer/AggregationFuzzerRunner.h"
+
+#include <gmock/gmock.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
@@ -90,8 +93,7 @@ TEST_F(AggregationFuzzerRunnerTest, mixedSelection) {
       getAggregateFunctionSignatures(),
       options.onlyFunctions,
       options.skipFunctions);
-  ASSERT_EQ(signatures.size(), 1);
-  EXPECT_TRUE(signatures.count("avg"));
+  ASSERT_THAT(signatures, testing::UnorderedElementsAre(testing::Key("avg")));
   VELOX_ASSERT_THROW(
       AggregationFuzzerRunner::run(
           0, std::make_unique<SelectionQueryRunner>(), options),
