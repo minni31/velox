@@ -15,6 +15,8 @@
  */
 #include "velox/functions/sparksql/Size.h"
 
+#include <cstring>
+
 #include "velox/expression/VectorFunction.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatMapVector.h"
@@ -60,9 +62,19 @@ class SizeFunction final : public exec::VectorFunction {
     if (input->encoding() == VectorEncoding::Simple::ARRAY ||
         input->encoding() == VectorEncoding::Simple::MAP) {
       const auto* rawSizes = input->asUnchecked<ArrayVectorBase>()->rawSizes();
+      const auto* rawNulls = input->rawNulls();
+      if (rawNulls != nullptr && !legacySizeOfNull_) {
+        // Copy the bytes without interpreting sizes that may be unset for
+        // null rows.
+        rows.applyToSelected([&](vector_size_t row) {
+          std::memcpy(rawResult + row, rawSizes + row, sizeof(*rawResult));
+        });
+        result->addNulls(rawNulls, rows);
+        return;
+      }
       applySizes(
           rows,
-          input->rawNulls(),
+          rawNulls,
           [rawSizes](vector_size_t row) { return rawSizes[row]; },
           rawResult,
           *result);
@@ -107,6 +119,7 @@ class SizeFunction final : public exec::VectorFunction {
   }
 
  private:
+  // Preserves unselected rows while applying the configured null policy.
   template <typename TSizeAt>
   void applySizes(
       const SelectivityVector& rows,
@@ -114,28 +127,26 @@ class SizeFunction final : public exec::VectorFunction {
       const TSizeAt& sizeAt,
       int32_t* rawResult,
       BaseVector& result) const {
-    auto* rawResultNulls =
-        rawNulls && !legacySizeOfNull_ ? result.mutableRawNulls() : nullptr;
-    const auto apply = [&]<bool mayHaveNulls>() {
-      rows.applyToSelected([&](vector_size_t row) {
-        if constexpr (mayHaveNulls) {
-          if (bits::isBitNull(rawNulls, row)) {
-            if (legacySizeOfNull_) {
-              rawResult[row] = -1;
-            } else {
-              bits::setNull(rawResultNulls, row);
-            }
-            return;
-          }
-        }
-        rawResult[row] = sizeAt(row);
-      });
-    };
-    if (rawNulls) {
-      apply.template operator()<true>();
-    } else {
-      apply.template operator()<false>();
+    if (rawNulls == nullptr) {
+      rows.applyToSelected(
+          [&](vector_size_t row) { rawResult[row] = sizeAt(row); });
+      return;
     }
+
+    if (legacySizeOfNull_) {
+      rows.applyToSelected([&](vector_size_t row) {
+        rawResult[row] = bits::isBitNull(rawNulls, row) ? -1 : sizeAt(row);
+      });
+      return;
+    }
+
+    // Wrapped null rows may not have a valid index into their base vector.
+    rows.applyToSelected([&](vector_size_t row) {
+      if (!bits::isBitNull(rawNulls, row)) {
+        rawResult[row] = sizeAt(row);
+      }
+    });
+    result.addNulls(rawNulls, rows);
   }
 
   // If true, returns -1 for null input. Otherwise, returns null.
@@ -159,6 +170,7 @@ std::vector<std::shared_ptr<exec::FunctionSignature>> sizeSignatures() {
           .build()};
 }
 
+// Captures the constant legacy-null policy when creating the function.
 std::shared_ptr<exec::VectorFunction> makeSize(
     const std::string& name,
     const std::vector<exec::VectorFunctionArg>& inputArgs,
