@@ -844,6 +844,11 @@ Expected<int32_t> fromDateString(const char* str, size_t len, ParseMode mode) {
     }
 
     switch (mode) {
+      case ParseMode::kStrict:
+      case ParseMode::kNonStrict:
+        return folly::makeUnexpected(
+            Status::UserError(
+                "Unable to parse date value: \"{}\"", std::string(str, len)));
       case ParseMode::kPrestoCast:
         return folly::makeUnexpected(
             Status::UserError(
