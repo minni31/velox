@@ -228,7 +228,12 @@ TEST_F(SizeTest, differentialEncodings) {
     auto indices =
         makeIndices(numRows, [numRows](auto row) { return numRows - row - 1; });
     auto repeated = makeIndices(numRows, [](auto row) { return row / 2; });
-    auto nulls = makeNulls(numRows, nullEvery(5));
+    const auto isWrapperNull = nullEvery(5);
+    auto nulls = makeNulls(numRows, isWrapperNull);
+    auto nullableIndices = makeIndices(numRows, [&](auto row) {
+      return isWrapperNull(row) ? std::numeric_limits<vector_size_t>::max()
+                                : numRows - row - 1;
+    });
     for (const auto nullable : {false, true}) {
       SCOPED_TRACE(nullable);
       std::vector<std::optional<ArrayElements>> arrays(numRows);
@@ -257,8 +262,8 @@ TEST_F(SizeTest, differentialEncodings) {
         check(
             wrapInDictionary(indices, input),
             wrapInDictionary(indices, reference));
-        auto dictionary =
-            BaseVector::wrapInDictionary(nulls, indices, numRows, input);
+        auto dictionary = BaseVector::wrapInDictionary(
+            nulls, nullableIndices, numRows, input);
         auto referenceDictionary =
             BaseVector::wrapInDictionary(nulls, indices, numRows, reference);
         check(dictionary, referenceDictionary);
