@@ -39,6 +39,32 @@ class EncodeTest : public SparkFunctionBaseTest {
     return evaluateOnce<std::string>("encode(c0, c1)", input, charset);
   }
 
+  // Checks output bytes with per-row and constant charset arguments.
+  void assertEncoding(
+      const std::string& input,
+      const std::string& charset,
+      const std::string& expected) {
+    EXPECT_EQ(encode(input, charset), expected);
+    EXPECT_EQ(
+        evaluateOnce<std::string>(
+            fmt::format("encode(c0, '{}')", charset),
+            std::optional<std::string>(input)),
+        expected);
+  }
+
+  // Checks unmappable-character errors with both charset argument forms.
+  void assertUnmappable(const std::string& input, const std::string& charset) {
+    const auto errorMessage = fmt::format(
+        "encode: input contains a character that cannot be encoded using '{}'",
+        charset);
+    VELOX_ASSERT_USER_THROW(encode(input, charset), errorMessage);
+    VELOX_ASSERT_USER_THROW(
+        evaluateOnce<std::string>(
+            fmt::format("encode(c0, '{}')", charset),
+            std::optional<std::string>(input)),
+        errorMessage);
+  }
+
   // Encodes and returns the raw output bytes, asserting a value was produced.
   std::vector<uint8_t> encodeBytes(
       const std::optional<std::string>& input,
@@ -558,11 +584,7 @@ TEST_F(EncodeTest, iso8859) {
             std::string("\0B", 2) + "\xC3\xBF" + ascii;
         const auto expected = (asciiLeading ? ascii + "\xE9" : "\xE9" + ascii) +
             std::string("\0B", 2) + "\xFF" + ascii;
-        EXPECT_EQ(encode(input, "ISO-8859-1"), expected);
-        EXPECT_EQ(
-            evaluateOnce<std::string>(
-                "encode(c0, 'ISO-8859-1')", std::optional<std::string>(input)),
-            expected);
+        assertEncoding(input, "ISO-8859-1", expected);
       }
     }
   }
@@ -806,10 +828,6 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
     enableLegacyCharsets(replaceUnmappable);
     for (const auto& golden : goldens) {
       SCOPED_TRACE(golden.charset);
-      const auto expression = fmt::format("encode(c0, '{}')", golden.charset);
-      const auto errorMessage = fmt::format(
-          "encode: input contains a character that cannot be encoded using '{}'",
-          golden.charset);
       for (const size_t length : {11, 12, 13, 31, 32, 63, 64, 65}) {
         SCOPED_TRACE(length);
         std::string denseReplacement;
@@ -818,19 +836,10 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
         }
         const std::string denseMalformed(length, '\xFF');
         if (golden.singleByte && !replaceUnmappable) {
-          VELOX_ASSERT_USER_THROW(
-              encode(denseMalformed, golden.charset), errorMessage);
-          VELOX_ASSERT_USER_THROW(
-              evaluateOnce<std::string>(
-                  expression, std::optional<std::string>(denseMalformed)),
-              errorMessage);
+          assertUnmappable(denseMalformed, golden.charset);
         } else {
           const auto expected = golden.bom + denseReplacement;
-          EXPECT_EQ(encode(denseMalformed, golden.charset), expected);
-          EXPECT_EQ(
-              evaluateOnce<std::string>(
-                  expression, std::optional<std::string>(denseMalformed)),
-              expected);
+          assertEncoding(denseMalformed, golden.charset, expected);
         }
         for (const auto& [bytes, numReplacements] : malformed) {
           SCOPED_TRACE(::testing::PrintToString(toBytes(bytes)));
@@ -848,22 +857,13 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
             SCOPED_TRACE(asciiLeading);
             const auto input = asciiLeading ? ascii + bytes : bytes + ascii;
             if (golden.singleByte && !replaceUnmappable) {
-              VELOX_ASSERT_USER_THROW(
-                  encode(input, golden.charset), errorMessage);
-              VELOX_ASSERT_USER_THROW(
-                  evaluateOnce<std::string>(
-                      expression, std::optional<std::string>(input)),
-                  errorMessage);
+              assertUnmappable(input, golden.charset);
               continue;
             }
             const auto expected = golden.bom +
                 (asciiLeading ? encodedAscii + replacement
                               : replacement + encodedAscii);
-            EXPECT_EQ(encode(input, golden.charset), expected);
-            EXPECT_EQ(
-                evaluateOnce<std::string>(
-                    expression, std::optional<std::string>(input)),
-                expected);
+            assertEncoding(input, golden.charset, expected);
           }
         }
       }
@@ -903,7 +903,6 @@ TEST_F(EncodeTest, standardValidBoundaries) {
     setLegacyCodingErrorAction(replaceUnmappable);
     for (const auto& golden : goldens) {
       SCOPED_TRACE(golden.charset);
-      const auto expression = fmt::format("encode(c0, '{}')", golden.charset);
       for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
         SCOPED_TRACE(length);
         const std::string ascii(length, 'A');
@@ -913,11 +912,7 @@ TEST_F(EncodeTest, standardValidBoundaries) {
         }
         const auto expectedAscii =
             (ascii.empty() ? std::string{} : golden.bom) + encodedAscii;
-        EXPECT_EQ(encode(ascii, golden.charset), expectedAscii);
-        EXPECT_EQ(
-            evaluateOnce<std::string>(
-                expression, std::optional<std::string>(ascii)),
-            expectedAscii);
+        assertEncoding(ascii, golden.charset, expectedAscii);
         if (length < scalar.size()) {
           continue;
         }
@@ -931,25 +926,13 @@ TEST_F(EncodeTest, standardValidBoundaries) {
           const auto input =
               asciiLeading ? inputPadding + scalar : scalar + inputPadding;
           if (golden.singleByte && !replaceUnmappable) {
-            const auto errorMessage = fmt::format(
-                "encode: input contains a character that cannot be encoded using '{}'",
-                golden.charset);
-            VELOX_ASSERT_USER_THROW(
-                encode(input, golden.charset), errorMessage);
-            VELOX_ASSERT_USER_THROW(
-                evaluateOnce<std::string>(
-                    expression, std::optional<std::string>(input)),
-                errorMessage);
+            assertUnmappable(input, golden.charset);
             continue;
           }
           const auto expected = golden.bom +
               (asciiLeading ? padding + golden.encoded
                             : golden.encoded + padding);
-          EXPECT_EQ(encode(input, golden.charset), expected);
-          EXPECT_EQ(
-              evaluateOnce<std::string>(
-                  expression, std::optional<std::string>(input)),
-              expected);
+          assertEncoding(input, golden.charset, expected);
         }
       }
     }

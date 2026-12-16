@@ -198,6 +198,7 @@ Status unmappableCharacter(const StringView& charset) {
 }
 
 Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
+  // Avoid UTF-8 validation overhead for inline ASCII strings.
   if ((input.isInline() && stringCore::isAscii(input.data(), input.size())) ||
       simdjson::validate_utf8(input.data(), input.size())) {
     result.setNoCopy(input);
