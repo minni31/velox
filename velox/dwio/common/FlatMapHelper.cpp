@@ -224,7 +224,7 @@ void initializeVectorImpl<TypeKind::ARRAY>(
     } else if (
         auto dict = dynamic_cast<const DictionaryVector<velox::ComplexType>*>(
             sourceVector)) {
-      auto array = dict->wrappedVector()->as<ArrayVector>();
+      auto wrappedArray = dict->wrappedVector()->as<ArrayVector>();
       for (auto i = range.offset; i < range.offset + range.size; ++i) {
         if (dict->isNullAt(i)) {
           continue;
@@ -232,9 +232,9 @@ void initializeVectorImpl<TypeKind::ARRAY>(
         auto index = dict->wrappedIndex(i);
         addVectorRange(
             elements,
-            array->elements().get(),
-            array->offsetAt(index),
-            array->sizeAt(index));
+            wrappedArray->elements().get(),
+            wrappedArray->offsetAt(index),
+            wrappedArray->sizeAt(index));
       }
     } else {
       DWIO_ENSURE(

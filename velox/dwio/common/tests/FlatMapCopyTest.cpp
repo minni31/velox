@@ -104,6 +104,32 @@ TEST_F(FlatMapCopyTest, dictionaryArraysWithoutNulls) {
       makeArrayVectorFromJson<int64_t>({"[30]", "[10]", "[]", "[30]"}), result);
 }
 
+TEST_F(FlatMapCopyTest, nestedDictionaryArrays) {
+  auto alphabet = makeArrayVectorFromJson<int64_t>({"[10]", "[20, 21]", "[]"});
+  auto innerDictionary = BaseVector::wrapInDictionary(
+      nullptr, makeIndices({2, 0, 1}), 3, alphabet);
+  auto source = BaseVector::wrapInDictionary(
+      nullptr, makeIndices({1, 0, 1, 2}), 4, innerDictionary);
+  const auto& type = source->type();
+  for (bool copyOneValue : {false, true}) {
+    SCOPED_TRACE(copyOneValue);
+    VectorPtr result;
+    initializeVector(result, type, *pool(), {source.get()});
+    if (copyOneValue) {
+      for (vector_size_t row = 0; row < source->size(); ++row) {
+        copyOne(type, *result, row, *source, row);
+      }
+    } else {
+      copy(type, *result, 0, *source, 0, source->size());
+    }
+
+    velox::test::assertEqualVectors(
+        makeArrayVectorFromJson<int64_t>({"[10]", "[]", "[10]", "[20, 21]"}),
+        result);
+    result->validate();
+  }
+}
+
 TEST_F(FlatMapCopyTest, dictionaryArrayNulls) {
   for (bool hasDictionaryNulls : {false, true}) {
     for (bool copyOneRow : {false, true}) {
