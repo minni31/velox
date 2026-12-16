@@ -80,6 +80,10 @@ class CaseExpr : public CaseExprBase {
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
  private:
+  bool nullSubjectCannotMatch() const override {
+    return eqExpr_->propagatesNulls();
+  }
+
   void evalCondition(
       size_t index,
       const SelectivityVector& rows,

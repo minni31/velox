@@ -2062,10 +2062,8 @@ TEST_P(ParameterizedExprTest, caseExprExceptionHandling) {
     EXPECT_TRUE(result->isNullAt(2));
   }
 
-  // Null propagation masks WHEN-value exceptions.
-  // All clauses propagate nulls from c0, so propagatesNulls_ is true.
-  // Rows where c0 is null are pre-deselected so always_throws_bigint is never
-  // called for them, and they return null cleanly.
+  // A null subject skips WHEN values. Both result branches also return null
+  // when c0 is null, so these rows can be pruned before evaluating any clause.
   //
   // c0 = {0, null, 2}.
   {
@@ -2130,13 +2128,11 @@ TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
        {"switch(1 / 0 > 0, c0)",
         "case 1 when 1 / 0 then c0 else c0 end",
         "case 1 / 0 when 1 then c0 else c0 end",
-        "if(if(true, 1, c0) / 0 > 0, c0, c0)",
-        "case 1 when if(true, 1, c0) / 0 then c0 else c0 end",
-        "case if(true, 1, c0) / 0 when 1 then c0 else c0 end",
         "if(coalesce(c0, 1) / 0 > 0, c0, c0)",
         "if(c1 / 0 > 0, c0 + c1, c0 + c1)",
-        "case 1 when c1 / 0 then c0 + c1 else c0 + c1 end",
-        "case c1 / 0 when 1 then c0 + c1 else c0 + c1 end"}) {
+        "case 1 when coalesce(c0, 1) / 0 then c0 else c0 end",
+        "case c1 when c1 / 0 then c0 + c1 else c0 - c1 end",
+        "case coalesce(c0, 1) / 0 when 1 then c0 else c0 end"}) {
     SCOPED_TRACE(expression);
     VELOX_ASSERT_USER_THROW(evaluate(expression, input), "division by zero");
     VELOX_ASSERT_USER_THROW(evaluateSimplified(expression), "division by zero");
@@ -2145,6 +2141,30 @@ TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
     assertEqualVectors(expected, evaluate(tryExpression, input));
     assertEqualVectors(expected, evaluateSimplified(tryExpression));
   }
+}
+
+TEST_P(ParameterizedExprTest, caseNullSubject) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({std::nullopt, 1, 2}),
+       makeFlatVector<int64_t>({10, 10, 10})});
+  const auto check = [&](const std::string& expression,
+                         const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, input));
+    auto simplified = compileExpression<exec::ExprSetSimplified>(
+        expression, asRowType(input->type()));
+    assertEqualVectors(expected, evaluate(simplified.get(), input));
+  };
+
+  // The WHEN value would divide by zero on the null subject row, which must
+  // go straight to ELSE even when the result fields differ from the subject.
+  check(
+      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
+      "then c0 + c1 else c0 - c1 end",
+      makeNullableFlatVector<int64_t>({std::nullopt, 11, -8}));
+  check(
+      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) then 11 else 22 end",
+      makeFlatVector<int64_t>({22, 11, 22}));
 }
 
 TEST_P(ParameterizedExprTest, switchExprWithNull) {
@@ -4962,26 +4982,25 @@ TEST_P(ParameterizedExprTest, peelingWithSmallerConstantInput) {
   assertEqualVectors(c1, result);
 }
 
-TEST_P(ParameterizedExprTest, ifWithLazyNulls) {
-  // Verify safe null pruning with flat and lazy inputs when every clause
-  // propagates nulls from both fields.
+TEST_P(ParameterizedExprTest, caseConditionErrorsWithLazyNulls) {
+  // WHEN errors must be reported for flat and lazy inputs, even when the
+  // result branches propagate nulls from another field.
   constexpr int32_t kSize = 100;
   const char* kExpr =
-      "CASE WHEN 10 % (c0 + c1 - 4) < 0 then c0 + c1 "
-      "when 10 % (c0 + c1 - 8) = 3 then c0 + c1 * 2 "
+      "CASE WHEN 10 % (c0 - 2) < 0 then c0 + c1 "
+      "when 10 % (c0 - 4) = 3 then c0 + c1 * 2 "
       "else c0 + c1 end";
-  EXPECT_TRUE(
-      propagatesNulls(parseExpression(kExpr, ROW({"c0", "c1"}, BIGINT()))));
   auto c0 = makeFlatVector<int64_t>(kSize, [](auto row) { return row % 10; });
   auto c1 = makeFlatVector<int64_t>(
       kSize,
       [](auto row) { return row; },
       [](auto row) { return row % 10 == 2 || row % 10 == 4; });
 
-  auto result = evaluate(kExpr, makeRowVector({c0, c1}));
-  auto resultFromLazy =
-      evaluate(kExpr, makeRowVector({c0, wrapInLazyDictionary(c1)}));
-  assertEqualVectors(result, resultFromLazy);
+  VELOX_ASSERT_THROW(
+      evaluate(kExpr, makeRowVector({c0, c1})), "Cannot divide by 0");
+  VELOX_ASSERT_THROW(
+      evaluate(kExpr, makeRowVector({c0, wrapInLazyDictionary(c1)})),
+      "Cannot divide by 0");
 }
 
 template <typename T>
