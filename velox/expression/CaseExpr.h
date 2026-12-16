@@ -80,8 +80,9 @@ class CaseExpr : public CaseExprBase {
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
  private:
+  // Vector equality treats a top-level null as indeterminate, not a match.
   bool nullSubjectCannotMatch() const override {
-    return eqExpr_->propagatesNulls();
+    return true;
   }
 
   void evalCondition(

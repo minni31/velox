@@ -2124,15 +2124,16 @@ TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
     return evaluate(exprSet.get(), input);
   };
 
+  // Use two WHEN clauses to exercise CaseExpr rather than lowering to IF.
   for (const auto* expression :
        {"switch(1 / 0 > 0, c0)",
-        "case 1 when 1 / 0 then c0 else c0 end",
-        "case 1 / 0 when 1 then c0 else c0 end",
+        "case 1 when 1 / 0 then c0 when 2 then c0 else c0 end",
+        "case 1 / 0 when 1 then c0 when 2 then c0 else c0 end",
         "if(coalesce(c0, 1) / 0 > 0, c0, c0)",
         "if(c1 / 0 > 0, c0 + c1, c0 + c1)",
-        "case 1 when coalesce(c0, 1) / 0 then c0 else c0 end",
-        "case c1 when c1 / 0 then c0 + c1 else c0 - c1 end",
-        "case coalesce(c0, 1) / 0 when 1 then c0 else c0 end"}) {
+        "case 1 when coalesce(c0, 1) / 0 then c0 when 2 then c0 else c0 end",
+        "case c1 when c1 / 0 then c0 + c1 when 2 then c0 * c1 else c0 - c1 end",
+        "case coalesce(c0, 1) / 0 when 1 then c0 when 2 then c0 else c0 end"}) {
     SCOPED_TRACE(expression);
     VELOX_ASSERT_USER_THROW(evaluate(expression, input), "division by zero");
     VELOX_ASSERT_USER_THROW(evaluateSimplified(expression), "division by zero");
@@ -2145,8 +2146,8 @@ TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
 
 TEST_P(ParameterizedExprTest, caseNullSubject) {
   const auto input = makeRowVector(
-      {makeNullableFlatVector<int64_t>({std::nullopt, 1, 2}),
-       makeFlatVector<int64_t>({10, 10, 10})});
+      {makeNullableFlatVector<int64_t>({std::nullopt, 1, 2, 3}),
+       makeFlatVector<int64_t>({10, 10, 10, 10})});
   const auto check = [&](const std::string& expression,
                          const VectorPtr& expected) {
     SCOPED_TRACE(expression);
@@ -2156,15 +2157,16 @@ TEST_P(ParameterizedExprTest, caseNullSubject) {
     assertEqualVectors(expected, evaluate(simplified.get(), input));
   };
 
-  // The WHEN value would divide by zero on the null subject row, which must
-  // go straight to ELSE even when the result fields differ from the subject.
+  // The first WHEN value divides by zero for a null subject. That row must
+  // skip both WHEN clauses even when the result fields differ from the subject.
   check(
       "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
-      "then c0 + c1 else c0 - c1 end",
-      makeNullableFlatVector<int64_t>({std::nullopt, 11, -8}));
+      "then c0 + c1 when 2 then c0 * c1 else c0 - c1 end",
+      makeNullableFlatVector<int64_t>({std::nullopt, 11, 20, -7}));
   check(
-      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) then 11 else 22 end",
-      makeFlatVector<int64_t>({22, 11, 22}));
+      "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
+      "then 11 when 2 then 33 else 22 end",
+      makeFlatVector<int64_t>({22, 11, 33, 22}));
 }
 
 TEST_P(ParameterizedExprTest, switchExprWithNull) {
