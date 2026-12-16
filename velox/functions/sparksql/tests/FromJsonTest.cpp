@@ -1315,6 +1315,16 @@ TEST_F(FromJsonTest, extendedDateYearsAndWhitespace) {
   testFromJson(input, makeNamedRowVector("a", expected));
 }
 
+TEST_F(FromJsonTest, oversizedDateYear) {
+  auto input = makeFlatVector<std::string>(
+      {R"({"a":"2500000000-01-01","b":42})", R"({"a":"1970-01-01","b":7})"});
+  auto expected = makeRowVector(
+      {"a", "b"},
+      {makeNullableFlatVector<int32_t>({std::nullopt, 0}, DATE()),
+       makeFlatVector<int32_t>({42, 7})});
+  testFromJson(input, expected);
+}
+
 TEST_F(FromJsonTest, basicShortDecimal) {
   auto expected = makeNullableFlatVector<int64_t>(
       {53'210,

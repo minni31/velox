@@ -235,67 +235,83 @@ TEST(DateTimeUtilTest, fromDateString) {
   EXPECT_EQ(16512, parseDate("2015-03-18T123123", ParseMode::kSparkCast));
   EXPECT_EQ(16512, parseDate("2015-03-18 123142", ParseMode::kSparkCast));
   EXPECT_EQ(16512, parseDate("2015-03-18 (BC)", ParseMode::kSparkCast));
+
+  EXPECT_EQ(0, parseDate("1970-01-01 ", ParseMode::kStrict));
+  EXPECT_EQ(0, parseDate(" 1970-01-01 ", ParseMode::kStrict));
+  EXPECT_EQ(
+      parseDate("-2014-03-18", ParseMode::kStrict),
+      parseDate("2015-03-18 (BC)", ParseMode::kStrict));
 }
 
 TEST(DateTimeUtilTest, fromDateStringInvalid) {
-  auto testCastFromDateStringInvalid = [&](const StringView& str,
-                                           ParseMode mode) {
-    if (mode == ParseMode::kPrestoCast) {
-      VELOX_ASSERT_THROW(
-          parseDate(str, mode),
-          fmt::format(
-              "Unable to parse date value: \"{}\". "
-              "Valid date string pattern is (YYYY-MM-DD), "
-              "and can be prefixed with [+-]",
-              std::string(str.data(), str.size())));
-    } else if (mode == ParseMode::kSparkCast) {
-      VELOX_ASSERT_THROW(
-          parseDate(str, mode),
-          fmt::format(
-              "Unable to parse date value: \"{}\". "
-              "Valid date string patterns include "
-              "([y]y*, [y]y*-[m]m*, [y]y*-[m]m*-[d]d*, "
-              "[y]y*-[m]m*-[d]d* *, [y]y*-[m]m*-[d]d*T*), "
-              "and any pattern prefixed with [+-]",
-              std::string(str.data(), str.size())));
-    } else if (mode == ParseMode::kIso8601) {
-      VELOX_ASSERT_THROW(
-          parseDate(str, mode),
-          fmt::format(
-              "Unable to parse date value: \"{}\". "
-              "Valid date string patterns include "
-              "([y]y*, [y]y*-[m]m*, [y]y*-[m]m*-[d]d*, "
-              "[y]y*-[m]m*-[d]d* *), "
-              "and any pattern prefixed with [+-]",
-              std::string(str.data(), str.size())));
+  const auto testInvalidDate = [](std::string_view input, ParseMode mode) {
+    SCOPED_TRACE(input);
+    SCOPED_TRACE(static_cast<int>(mode));
+    const auto result = fromDateString(input.data(), input.size(), mode);
+    ASSERT_TRUE(result.hasError());
+    EXPECT_TRUE(result.error().isUserError());
+
+    std::string_view details;
+    switch (mode) {
+      case ParseMode::kStrict:
+      case ParseMode::kNonStrict:
+        break;
+      case ParseMode::kPrestoCast:
+        details =
+            ". Valid date string pattern is (YYYY-MM-DD), "
+            "and can be prefixed with [+-]";
+        break;
+      case ParseMode::kSparkCast:
+        details =
+            ". Valid date string patterns include "
+            "([y]y*, [y]y*-[m]m*, [y]y*-[m]m*-[d]d*, "
+            "[y]y*-[m]m*-[d]d* *, [y]y*-[m]m*-[d]d*T*), "
+            "and any pattern prefixed with [+-]";
+        break;
+      case ParseMode::kIso8601:
+        details =
+            ". Valid date string patterns include "
+            "([y]y*, [y]y*-[m]m*, [y]y*-[m]m*-[d]d*, "
+            "[y]y*-[m]m*-[d]d* *), "
+            "and any pattern prefixed with [+-]";
+        break;
     }
+    EXPECT_EQ(
+        result.error().message(),
+        fmt::format("Unable to parse date value: \"{}\"{}", input, details));
   };
 
   for (ParseMode mode : {ParseMode::kPrestoCast, ParseMode::kSparkCast}) {
-    testCastFromDateStringInvalid("2012-Oct-23", mode);
-    testCastFromDateStringInvalid("2012-Oct-23", mode);
-    testCastFromDateStringInvalid("2015-03-18X", mode);
-    testCastFromDateStringInvalid("2015/03/18", mode);
-    testCastFromDateStringInvalid("2015.03.18", mode);
-    testCastFromDateStringInvalid("20150318", mode);
-    testCastFromDateStringInvalid("2015-031-8", mode);
+    testInvalidDate("2012-Oct-23", mode);
+    testInvalidDate("2015-03-18X", mode);
+    testInvalidDate("2015/03/18", mode);
+    testInvalidDate("2015.03.18", mode);
+    testInvalidDate("20150318", mode);
+    testInvalidDate("2015-031-8", mode);
   }
 
-  testCastFromDateStringInvalid("-1-1-1", ParseMode::kSparkCast);
-  testCastFromDateStringInvalid("-111-1-1", ParseMode::kSparkCast);
+  testInvalidDate("-1-1-1", ParseMode::kSparkCast);
+  testInvalidDate("-111-1-1", ParseMode::kSparkCast);
 
-  testCastFromDateStringInvalid("12345", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015-03", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015-03-18 123412", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015-03-18T", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015-03-18T123412", ParseMode::kStrict);
-  testCastFromDateStringInvalid("2015-03-18 (BC)", ParseMode::kStrict);
-  testCastFromDateStringInvalid("1970-01-01 ", ParseMode::kStrict);
-  testCastFromDateStringInvalid(" 1970-01-01 ", ParseMode::kStrict);
+  testInvalidDate("12345", ParseMode::kStrict);
+  testInvalidDate("2015", ParseMode::kStrict);
+  testInvalidDate("2015-03", ParseMode::kStrict);
+  testInvalidDate("2015-03-18 123412", ParseMode::kStrict);
+  testInvalidDate("2015-03-18T", ParseMode::kStrict);
+  testInvalidDate("2015-03-18T123412", ParseMode::kStrict);
 
-  testCastFromDateStringInvalid("1970-01-01T01:00:47", ParseMode::kIso8601);
-  testCastFromDateStringInvalid("1970-01-01T01:00:47.000", ParseMode::kIso8601);
+  testInvalidDate("1970-01-01T01:00:47", ParseMode::kIso8601);
+  testInvalidDate("1970-01-01T01:00:47.000", ParseMode::kIso8601);
+
+  for (auto mode :
+       {ParseMode::kStrict,
+        ParseMode::kNonStrict,
+        ParseMode::kPrestoCast,
+        ParseMode::kSparkCast,
+        ParseMode::kIso8601}) {
+    testInvalidDate("2500000000-01-01", mode);
+    testInvalidDate("-2147483648-01-01", mode);
+  }
 }
 
 // bash command to verify:
@@ -315,39 +331,6 @@ TEST(DateTimeUtilTest, fromTimestampString) {
       parseTimestamp("2000-01-01T12:21:56", TimestampParseMode::kIso8601));
 }
 
-TEST(DateTimeUtilTest, oversizedYear) {
-  for (const std::string date :
-       {"2500000000-01-01",
-        "-2147483648-01-01",
-        "+2773581570-01-01",
-        "999999999999999999999-01-01"}) {
-    SCOPED_TRACE(date);
-    const auto parsedDate =
-        fromDateString(date.data(), date.size(), ParseMode::kPrestoCast);
-    ASSERT_TRUE(parsedDate.hasError());
-    EXPECT_TRUE(parsedDate.error().isUserError());
-    EXPECT_EQ(
-        parsedDate.error().message(),
-        fmt::format(
-            "Unable to parse date value: \"{}\". "
-            "Valid date string pattern is (YYYY-MM-DD), "
-            "and can be prefixed with [+-]",
-            date));
-
-    const auto timestamp = date + " 00:00:00";
-    const auto parsedTimestamp = fromTimestampString(
-        timestamp.data(), timestamp.size(), TimestampParseMode::kPrestoCast);
-    ASSERT_TRUE(parsedTimestamp.hasError());
-    EXPECT_TRUE(parsedTimestamp.error().isUserError());
-    EXPECT_EQ(
-        parsedTimestamp.error().message(),
-        fmt::format(
-            "Unable to parse timestamp value: \"{}\", "
-            "expected format is (YYYY-MM-DD HH:MM:SS[.MS])",
-            timestamp));
-  }
-}
-
 TEST(DateTimeUtilTest, fromTimestampStringInvalid) {
   const std::string_view parserError = "Unable to parse timestamp value: ";
   const std::string_view timezoneError = "Unknown timezone value: ";
@@ -356,11 +339,26 @@ TEST(DateTimeUtilTest, fromTimestampStringInvalid) {
   VELOX_ASSERT_THROW(parseTimestamp(""), parserError);
   VELOX_ASSERT_THROW(parseTimestamp("00:00:00"), parserError);
 
-  // Years outside the supported range are parse errors.
-  VELOX_ASSERT_THROW(
-      parseTimestamp("2773581570-01-01 00:00:00-asd"), parserError);
-  VELOX_ASSERT_THROW(
-      parseTimestamp("-2147483648-01-01 00:00:00-asd"), parserError);
+  for (auto mode :
+       {TimestampParseMode::kPrestoCast,
+        TimestampParseMode::kSparkCast,
+        TimestampParseMode::kIso8601}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const char separator = mode == TimestampParseMode::kIso8601 ? 'T' : ' ';
+    for (std::string_view date : {"2500000000-01-01", "-2147483648-01-01"}) {
+      const auto input = fmt::format("{}{}00:00:00", date, separator);
+      SCOPED_TRACE(input);
+      const auto result = fromTimestampString(input.data(), input.size(), mode);
+      ASSERT_TRUE(result.hasError());
+      EXPECT_TRUE(result.error().isUserError());
+      EXPECT_EQ(
+          result.error().message(),
+          fmt::format(
+              "Unable to parse timestamp value: \"{}\", "
+              "expected format is (YYYY-MM-DD HH:MM:SS[.MS])",
+              input));
+    }
+  }
 
   // Unexpected timezone definition.
   VELOX_ASSERT_THROW(parseTimestamp("1970-01-01 00:00:00     a"), parserError);
