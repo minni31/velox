@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -33,6 +34,14 @@ namespace {
 
 class EncodeTest : public SparkFunctionBaseTest {
  protected:
+  static std::string repeat(std::string_view pattern, size_t count) {
+    std::string result;
+    for (size_t i = 0; i < count; ++i) {
+      result.append(pattern);
+    }
+    return result;
+  }
+
   std::optional<std::string> encode(
       const std::optional<std::string>& input,
       const std::optional<std::string>& charset) {
@@ -79,10 +88,6 @@ class EncodeTest : public SparkFunctionBaseTest {
 
   static std::vector<uint8_t> toBytes(std::string_view input) {
     return std::vector<uint8_t>(input.begin(), input.end());
-  }
-
-  void enableLegacyCodingErrorAction() {
-    setLegacyCodingErrorAction(true);
   }
 
   void setLegacyCodingErrorAction(bool enabled) {
@@ -737,7 +742,7 @@ TEST_F(EncodeTest, codingErrorAction) {
             std::optional<std::string>("\xC4\x80")),
         std::nullopt);
   }
-  enableLegacyCodingErrorAction();
+  setLegacyCodingErrorAction(true);
   for (const auto* charset : {"US-ASCII", "ISO-8859-1"}) {
     SCOPED_TRACE(charset);
     EXPECT_EQ(encode("\xC4\x80", charset), "?");
@@ -830,10 +835,7 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
       SCOPED_TRACE(golden.charset);
       for (const size_t length : {11, 12, 13, 31, 32, 63, 64, 65}) {
         SCOPED_TRACE(length);
-        std::string denseReplacement;
-        for (size_t i = 0; i < length; ++i) {
-          denseReplacement += golden.replacement;
-        }
+        const auto denseReplacement = repeat(golden.replacement, length);
         const std::string denseMalformed(length, '\xFF');
         if (golden.singleByte && !replaceUnmappable) {
           assertUnmappable(denseMalformed, golden.charset);
@@ -845,14 +847,8 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
           SCOPED_TRACE(::testing::PrintToString(toBytes(bytes)));
           const auto numAscii = length - bytes.size();
           const std::string ascii(numAscii, 'A');
-          std::string encodedAscii;
-          for (size_t i = 0; i < numAscii; ++i) {
-            encodedAscii += golden.asciiPattern;
-          }
-          std::string replacement;
-          for (size_t i = 0; i < numReplacements; ++i) {
-            replacement += golden.replacement;
-          }
+          const auto encodedAscii = repeat(golden.asciiPattern, numAscii);
+          const auto replacement = repeat(golden.replacement, numReplacements);
           for (const bool asciiLeading : {false, true}) {
             SCOPED_TRACE(asciiLeading);
             const auto input = asciiLeading ? ascii + bytes : bytes + ascii;
@@ -906,20 +902,15 @@ TEST_F(EncodeTest, standardValidBoundaries) {
       for (const size_t length : {0, 1, 11, 12, 13, 31, 32, 63, 64, 65, 256}) {
         SCOPED_TRACE(length);
         const std::string ascii(length, 'A');
-        std::string encodedAscii;
-        for (size_t i = 0; i < length; ++i) {
-          encodedAscii += golden.asciiPattern;
-        }
+        const auto encodedAscii = repeat(golden.asciiPattern, length);
         const auto expectedAscii =
             (ascii.empty() ? std::string{} : golden.bom) + encodedAscii;
         assertEncoding(ascii, golden.charset, expectedAscii);
         if (length < scalar.size()) {
           continue;
         }
-        std::string padding;
-        for (size_t i = scalar.size(); i < length; ++i) {
-          padding += golden.asciiPattern;
-        }
+        const auto padding =
+            repeat(golden.asciiPattern, length - scalar.size());
         for (const bool asciiLeading : {false, true}) {
           SCOPED_TRACE(asciiLeading);
           const std::string inputPadding(length - scalar.size(), 'A');
