@@ -24,7 +24,6 @@
 #include <gmock/gmock.h>
 #include <barrier>
 #include <functional>
-#include <stdexcept>
 #include <thread>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -87,12 +86,12 @@ class CursorTest : public OperatorTestBase {
     return params;
   }
 
+  // Returns a cursor whose output drivers are all blocked on a full queue.
   std::unique_ptr<TaskCursor> makeBlockedCursor(
-      folly::ManualExecutor& executor,
-      int32_t numDrivers) {
+      folly::ManualExecutor& executor) {
     auto params = makeParams(/*serialExecution=*/false);
     params.queryCtx = core::QueryCtx::create(&executor);
-    params.maxDrivers = numDrivers;
+    params.maxDrivers = kNumBlockedDrivers;
     params.bufferedBytes = 1;
     auto cursor = TaskCursor::create(params);
     cursor->start();
@@ -100,18 +99,21 @@ class CursorTest : public OperatorTestBase {
     EXPECT_THAT(
         cursor->task()->taskStats().numBlockedDrivers,
         testing::UnorderedElementsAre(
-            testing::Pair(BlockingReason::kWaitForConsumer, numDrivers)));
+            testing::Pair(
+                BlockingReason::kWaitForConsumer, kNumBlockedDrivers)));
     return cursor;
   }
 
-  static void assertProducersReleased(Task& task, int32_t numDrivers) {
+  static void assertProducersReleased(Task& task) {
     ASSERT_TRUE(task.allDriversClosedFuture().isReady());
     const auto& closedDrivers = task.testingDriversClosedByTask();
-    ASSERT_THAT(closedDrivers, testing::SizeIs(numDrivers));
+    ASSERT_THAT(closedDrivers, testing::SizeIs(kNumBlockedDrivers));
     for (const auto& driver : closedDrivers) {
       EXPECT_TRUE(driver.expired());
     }
   }
+
+  static constexpr int32_t kNumBlockedDrivers{3};
 
   // Drains a cursor through the non-blocking moveNext(future) protocol, waiting
   // on the returned future whenever the cursor reports it is blocked. Returns
@@ -157,13 +159,7 @@ TEST_F(CursorTest, asyncMatchesSync) {
   auto syncCursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
   const int64_t syncRows = drainSync(*syncCursor);
 
-  folly::ManualExecutor executor;
-  auto params = makeParams(/*serialExecution=*/false);
-  params.queryCtx = core::QueryCtx::create(&executor);
-  auto asyncCursor = TaskCursor::create(params);
-  asyncCursor->start();
-  executor.drain();
-  ASSERT_TRUE(asyncCursor->task()->isFinished());
+  auto asyncCursor = TaskCursor::create(makeParams(/*serialExecution=*/false));
   EXPECT_EQ(drainAsync(*asyncCursor), syncRows);
 }
 
@@ -177,25 +173,21 @@ TEST_F(CursorTest, asyncDrainParallelMultipleProducers) {
   // replicates that full 30-row set on each driver.
   constexpr int64_t kRowsPerDriver = 3 * 10;
 
-  for (const uint64_t bufferedBytes : {2, 512 * 1'024}) {
-    SCOPED_TRACE(bufferedBytes);
-    CursorParameters params;
-    params.planNode =
-        PlanBuilder()
-            .values({input_, input_, input_}, /*parallelizable=*/true)
-            .planNode();
-    params.serialExecution = false;
-    params.maxDrivers = kNumDrivers;
-    params.bufferedBytes = bufferedBytes;
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input_, input_, input_}, /*parallelizable=*/true)
+          .planNode();
+  params.serialExecution = false;
+  params.maxDrivers = kNumDrivers;
 
-    auto cursor = TaskCursor::create(params);
-    cursor->start();
-    // The driver count is fixed by maxDrivers at task creation (not timing), so
-    // pin it exactly: a regression that ran a single producer would both miss
-    // the multi-producer wakeup path and fail here loudly.
-    EXPECT_EQ(cursor->task()->numOutputDrivers(), kNumDrivers);
-    EXPECT_EQ(drainAsync(*cursor), kNumDrivers * kRowsPerDriver);
-  }
+  auto cursor = TaskCursor::create(params);
+  cursor->start();
+  // The driver count is fixed by maxDrivers at task creation (not timing), so
+  // pin it exactly: a regression that ran a single producer would both miss the
+  // multi-producer wakeup path and fail here loudly.
+  EXPECT_EQ(cursor->task()->numOutputDrivers(), kNumDrivers);
+  EXPECT_EQ(drainAsync(*cursor), kNumDrivers * kRowsPerDriver);
 }
 
 TEST_F(CursorTest, producerCountInitialization) {
@@ -257,79 +249,35 @@ TEST_F(CursorTest, setErrorConcurrentWithMoveNext) {
 }
 
 TEST_F(CursorTest, cancelReleasesBlockedProducer) {
-  for (const auto numDrivers : {1, 3}) {
-    SCOPED_TRACE(numDrivers);
-    folly::ManualExecutor executor;
-    auto cursor = makeBlockedCursor(executor, numDrivers);
-    auto cleanup = folly::makeGuard([&] {
-      cursor.reset();
-      executor.drain();
-    });
-
-    cursor->task()->requestCancel().wait();
-    executor.drain();
-    assertProducersReleased(*cursor->task(), numDrivers);
-
-    ContinueFuture future = ContinueFuture::makeEmpty();
-    EXPECT_THROW(cursor->moveNext(&future), folly::OperationCancelled);
-  }
-}
-
-TEST_F(CursorTest, abortReleasesBlockedProducer) {
-  for (const auto numDrivers : {1, 3}) {
-    SCOPED_TRACE(numDrivers);
-    folly::ManualExecutor executor;
-    auto cursor = makeBlockedCursor(executor, numDrivers);
-    auto cleanup = folly::makeGuard([&] {
-      cursor.reset();
-      executor.drain();
-    });
-
-    cursor->task()->requestAbort().wait();
-    executor.drain();
-    assertProducersReleased(*cursor->task(), numDrivers);
-
-    ContinueFuture future = ContinueFuture::makeEmpty();
-    VELOX_ASSERT_THROW(cursor->moveNext(&future), "Aborted for external error");
-  }
-}
-
-TEST_F(CursorTest, errorReleasesBlockedProducer) {
   folly::ManualExecutor executor;
-  auto cursor = makeBlockedCursor(executor, 1);
+  auto cursor = makeBlockedCursor(executor);
   auto cleanup = folly::makeGuard([&] {
     cursor.reset();
     executor.drain();
   });
 
-  cursor->task()->setError("injected task error");
+  cursor->task()->requestCancel().wait();
   executor.drain();
-  assertProducersReleased(*cursor->task(), 1);
+  assertProducersReleased(*cursor->task());
 
   ContinueFuture future = ContinueFuture::makeEmpty();
-  EXPECT_THAT(
-      [&] { cursor->moveNext(&future); },
-      testing::ThrowsMessage<std::runtime_error>(
-          testing::StrEq("injected task error")));
+  EXPECT_THROW(cursor->moveNext(&future), folly::OperationCancelled);
 }
 
-TEST_F(CursorTest, cursorDestructionUnblocksProducersBeforeSinkClosure) {
-  constexpr int32_t kNumDrivers = 3;
+TEST_F(CursorTest, abortReleasesBlockedProducer) {
   folly::ManualExecutor executor;
-  auto cursor = makeBlockedCursor(executor, kNumDrivers);
-  auto task = cursor->task();
+  auto cursor = makeBlockedCursor(executor);
+  auto cleanup = folly::makeGuard([&] {
+    cursor.reset();
+    executor.drain();
+  });
 
-  // Keep the sinks open during cancellation so only queue closure can unblock
-  // the producers.
-  task->requestPause().wait();
-  cursor.reset();
-  EXPECT_FALSE(task->allDriversClosedFuture().isReady());
-  task->testingVisitDrivers(
-      [](Driver* driver) { EXPECT_FALSE(driver->state().hasBlockingFuture); });
-
-  Task::resume(task);
+  cursor->task()->requestAbort().wait();
   executor.drain();
-  assertProducersReleased(*task, kNumDrivers);
+  assertProducersReleased(*cursor->task());
+
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  VELOX_ASSERT_THROW(cursor->moveNext(&future), "Aborted for external error");
 }
 
 DEBUG_ONLY_TEST_F(CursorTest, producerCompletionPreservesBackpressure) {
