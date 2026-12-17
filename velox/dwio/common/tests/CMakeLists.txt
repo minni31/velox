@@ -40,7 +40,7 @@ add_executable(
   DataBufferTests.cpp
   DecoderUtilTest.cpp
   ExecutorBarrierTest.cpp
-  FlatMapRowCopyTest.cpp
+  FlatMapHelperTest.cpp
   OnDemandUnitLoaderTests.cpp
   ParallelUnitLoaderPrefetchTest.cpp
   ParallelUnitLoaderTest.cpp
