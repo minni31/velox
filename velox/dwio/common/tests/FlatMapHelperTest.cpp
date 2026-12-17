@@ -23,15 +23,15 @@
 namespace facebook::velox::dwio::common::flatmap {
 namespace {
 
-class FlatMapRowCopyTest : public testing::Test,
-                           public velox::test::VectorTestBase {
+class FlatMapHelperTest : public testing::Test,
+                          public velox::test::VectorTestBase {
  protected:
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance({});
   }
 };
 
-TEST_F(FlatMapRowCopyTest, nullRows) {
+TEST_F(FlatMapHelperTest, nullRows) {
   const auto source = makeRowVector(
       {
           makeArrayVectorFromJson<int64_t>({"[10]", "[20, 21]", "[]", "[30]"}),
