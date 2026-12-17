@@ -20,7 +20,6 @@
 #include <cmath>
 #include <limits>
 #include <optional>
-#include <system_error>
 #include <type_traits>
 
 #include "velox/common/base/CheckedArithmetic.h"
@@ -37,12 +36,16 @@ namespace facebook::velox::functions::sparksql {
 namespace detail {
 
 /// Rounds finite values using Java 11/17 decimal digits and HALF_UP.
-double roundJavaDecimal(double value, int32_t scale);
+template <typename T>
+T roundJavaDecimal(T value, int32_t scale);
+
+/// Scales an integral decimal coefficient directly to REAL.
+float roundRealCoefficient(double coefficient, int32_t scale);
 
 } // namespace detail
 
-/// Rounds floating-point inputs with DOUBLE working precision and positive
-/// zero results.
+/// Rounds floating-point inputs using DOUBLE to select the decimal coefficient
+/// and the input type to represent the result.
 template <typename TExec>
 struct RoundFunction {
   /// Caches the scaling factor when the scale is constant.
@@ -67,25 +70,47 @@ struct RoundFunction {
     }
 
     const double value = number;
-    double rounded = value;
+    if (scale >= 0 && std::trunc(value) == value) {
+      result = number == 0 ? TInput{0} : number;
+      return;
+    }
+
     if (scale < -22 || scale > 22) {
-      rounded = detail::roundJavaDecimal(value, scale);
+      result = detail::roundJavaDecimal(number, scale);
     } else {
       const double factor = scaleFactor_ ? *scaleFactor_ : scalingFactor(scale);
+      // At these scales only integral inputs could overflow when scaling up,
+      // and the identity path already returned them.
       const double scaled = scale < 0 ? value / factor : value * factor;
       const double magnitude = std::abs(scaled);
       // Scaling and Java decimal conversion can move values across a half.
       // Use decimal digits within a conservative bound on both errors.
-      if (!std::isfinite(scaled) ||
-          std::abs(magnitude - std::trunc(magnitude) - 0.5) <=
-              magnitude * 0x1p-51) {
-        rounded = detail::roundJavaDecimal(value, scale);
+      if (std::abs(magnitude - std::trunc(magnitude) - 0.5) <=
+          magnitude * 0x1p-51) {
+        result = detail::roundJavaDecimal(number, scale);
       } else {
-        const double roundedScaled = std::round(scaled);
-        rounded = scale < 0 ? roundedScaled * factor : roundedScaled / factor;
+        const double coefficient = std::round(scaled);
+        const double rounded =
+            scale < 0 ? coefficient * factor : coefficient / factor;
+        if constexpr (std::is_same_v<TInput, float>) {
+          // Nonzero results here are at least 1e-22 in magnitude and below
+          // REAL's upper limit (the coefficient is bounded by 2^50). Narrowing
+          // can double-round only at a REAL midpoint.
+          constexpr int kDiscardedBits = std::numeric_limits<double>::digits -
+              std::numeric_limits<float>::digits;
+          constexpr uint64_t kMidpointBit = uint64_t{1} << (kDiscardedBits - 1);
+          const bool midpoint = (std::bit_cast<uint64_t>(rounded) &
+                                 (2 * kMidpointBit - 1)) == kMidpointBit;
+          if (midpoint) {
+            result = detail::roundRealCoefficient(coefficient, scale);
+          } else {
+            result = static_cast<float>(rounded);
+          }
+        } else {
+          result = rounded;
+        }
       }
     }
-    result = static_cast<TInput>(rounded);
     if (result == 0) {
       result = 0;
     }
@@ -94,8 +119,8 @@ struct RoundFunction {
  private:
   // Uses a positive factor so negative scales divide before rounding.
   static double scalingFactor(int32_t scale) {
-    const int64_t exponent = scale < 0 ? -static_cast<int64_t>(scale) : scale;
-    return std::pow(10.0, static_cast<double>(exponent));
+    return static_cast<double>(
+        DecimalArithmetic::kPowersOfTen[std::abs(scale)]);
   }
 
   // Retains the factor only when the scale is constant.

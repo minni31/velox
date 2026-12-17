@@ -19,13 +19,61 @@
 #include <fast_float/fast_float.h>
 #include <fmt/format.h>
 #include <array>
+#include <system_error>
 
 #include "velox/functions/sparksql/JavaFloatingDecimal.h"
 
 namespace facebook::velox::functions::sparksql::detail {
 
-double roundJavaDecimal(double value, int32_t scale) {
-  const double magnitude = std::abs(value);
+namespace {
+
+template <typename T>
+T decimalCoefficientToFloatingPoint(uint64_t coefficient, int32_t scale) {
+  if (coefficient == 0 || scale == 0) {
+    return static_cast<T>(coefficient);
+  }
+
+  // Exact operands let one multiply or divide round directly to T.
+  constexpr int32_t kMaxExactScale = std::is_same_v<T, float> ? 10 : 22;
+  constexpr uint64_t kMaxExactCoefficient = uint64_t{1}
+      << std::numeric_limits<T>::digits;
+  if (scale >= -kMaxExactScale && scale <= kMaxExactScale &&
+      coefficient <= kMaxExactCoefficient) {
+    const T factor =
+        static_cast<T>(DecimalArithmetic::kPowersOfTen[std::abs(scale)]);
+    const auto exactCoefficient = static_cast<T>(coefficient);
+    return scale < 0 ? exactCoefficient * factor : exactCoefficient / factor;
+  }
+
+  std::array<char, 32> buffer;
+  const auto* end = fmt::format_to(
+      buffer.data(), "{}e{}", coefficient, -static_cast<int64_t>(scale));
+  T rounded = std::numeric_limits<T>::quiet_NaN();
+  const auto [parsedEnd, error] =
+      fast_float::from_chars(buffer.data(), end, rounded);
+  VELOX_CHECK_EQ(parsedEnd - buffer.data(), end - buffer.data());
+  VELOX_CHECK(
+      error == std::errc{} ||
+          (error == std::errc::result_out_of_range &&
+           (std::isinf(rounded) || rounded == 0)),
+      "Failed to parse rounded floating-point value: {}",
+      static_cast<int>(error));
+  return rounded;
+}
+
+} // namespace
+
+float roundRealCoefficient(double coefficient, int32_t scale) {
+  // The near-half guard bounds the magnitude of this coefficient to 2^50.
+  return std::copysign(
+      decimalCoefficientToFloatingPoint<float>(
+          static_cast<uint64_t>(std::abs(coefficient)), scale),
+      static_cast<float>(coefficient));
+}
+
+template <typename T>
+T roundJavaDecimal(T value, int32_t scale) {
+  const double magnitude = std::abs(static_cast<double>(value));
   if (magnitude == 0) {
     return 0;
   }
@@ -50,21 +98,11 @@ double roundJavaDecimal(double value, int32_t scale) {
     ++coefficient;
   }
 
-  std::array<char, 32> buffer;
-  const auto* end = fmt::format_to(
-      buffer.data(), "{}e{}", coefficient, -static_cast<int64_t>(scale));
-  double rounded;
-  const auto [parsedEnd, error] =
-      fast_float::from_chars(buffer.data(), end, rounded);
-  VELOX_CHECK_EQ(parsedEnd - buffer.data(), end - buffer.data());
-  // Rounded decimal values can legitimately overflow or underflow DOUBLE.
-  VELOX_CHECK(
-      error == std::errc{} ||
-          (error == std::errc::result_out_of_range &&
-           (std::isinf(rounded) || rounded == 0)),
-      "Failed to parse rounded floating-point value: {}",
-      static_cast<int>(error));
-  return std::copysign(rounded, value);
+  return std::copysign(
+      decimalCoefficientToFloatingPoint<T>(coefficient, scale), value);
 }
+
+template float roundJavaDecimal(float, int32_t);
+template double roundJavaDecimal(double, int32_t);
 
 } // namespace facebook::velox::functions::sparksql::detail

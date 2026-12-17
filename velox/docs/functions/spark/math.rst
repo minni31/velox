@@ -492,9 +492,11 @@ Mathematical Functions
     ``spark.ansi_enabled`` is true; otherwise the result wraps to the input
     type's two's-complement representation.
 
-    Floating-point inputs use DOUBLE working precision and HALF_UP rounding of
-    the decimal representation produced by Java 11/17 ``Double.toString``,
-    equivalent to ``BigDecimal.valueOf(x).setScale(d, HALF_UP).doubleValue()``.
+    Floating-point inputs use HALF_UP rounding of the decimal representation
+    produced by Java 11/17 ``Double.toString`` (after widening REAL to DOUBLE).
+    The rounded decimal is converted directly to the input type, equivalent to
+    calling ``floatValue()`` for REAL or ``doubleValue()`` for DOUBLE on
+    ``BigDecimal.valueOf(x).setScale(d, HALF_UP)``.
     For example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.58``, and
     ``round(cast(2.5e23 as DOUBLE), -23)`` returns ``3e23``.
 

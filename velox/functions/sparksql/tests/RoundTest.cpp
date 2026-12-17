@@ -219,6 +219,37 @@ TEST_P(RoundTest, coarseScales) {
       -5'000'000'000'000'000'000LL, -19, 8'446'744'073'709'551'616LL);
 }
 
+TEST_P(RoundTest, floatingPointIntegralIdentity) {
+  const auto check = [this]<typename T>() {
+    std::vector<std::tuple<T, int32_t, T>> rows;
+    for (const int32_t scale :
+         {0, 2, 22, 23, 308, 323, std::numeric_limits<int32_t>::max()}) {
+      for (const T value :
+           {T{1},
+            T{25},
+            std::ldexp(T{1}, std::numeric_limits<T>::digits - 1),
+            static_cast<T>(1e16),
+            std::numeric_limits<T>::max()}) {
+        rows.emplace_back(value, scale, value);
+        rows.emplace_back(-value, scale, -value);
+      }
+    }
+    checkFloatingPointRows(rows);
+    const auto integralBoundary =
+        std::ldexp(T{1}, std::numeric_limits<T>::digits - 1);
+    checkFloatingPointRows<T>({
+        {std::nextafter(T{1}, T{0}), 0, T{1}},
+        {std::nextafter(T{1}, T{2}), 0, T{1}},
+        {std::nextafter(integralBoundary, T{0}), 0, integralBoundary},
+        {std::nextafter(-integralBoundary, T{0}), 0, -integralBoundary},
+        {T{25}, -1, T{30}},
+        {T{-25}, -1, T{-30}},
+    });
+  };
+  check.template operator()<float>();
+  check.template operator()<double>();
+}
+
 TEST_P(RoundTest, floatingPointScales) {
   const auto checkPositiveScales = [this]<typename T>() {
     checkFloatingPointRows<T>({
@@ -232,6 +263,11 @@ TEST_P(RoundTest, floatingPointScales) {
   };
   checkPositiveScales.template operator()<float>();
   checkPositiveScales.template operator()<double>();
+  checkFloatingPointRows<float>({
+      {0x1p-11f, 10, 0x1.000002p-11f},
+      {0x1p-12f, 11, 0x1p-12f},
+      {33554452.0f, -1, 33554448.0f},
+  });
 
   const auto maximum = std::numeric_limits<double>::max();
   checkFloatingPointRows<double>({
@@ -249,12 +285,16 @@ TEST_P(RoundTest, floatingPointScales) {
       {-1.26e-50, 50, -1e-50},
       {1.26e-22, 22, 1e-22},
       {1.26e-23, 23, 1e-23},
+      {0x1p-23, 22, 0x1.0000000000002p-23},
       {1.26e-308, 308, 1e-308},
       {std::nextafter(25.0, 0.0), -1, 20.0},
       {std::nextafter(-25.0, 0.0), -1, -20.0},
       {std::nextafter(0x1p56, 0.0), -1, std::nextafter(0x1p56, 0.0)},
       {0x1p56, -1, 0x1p56},
       {std::nextafter(0x1p56, maximum), -1, std::nextafter(0x1p56, maximum)},
+      // Scaling these inputs before the identity check would overflow.
+      {maximum, 1, maximum},
+      {-maximum, 1, -maximum},
       {maximum, -6, maximum},
       {-maximum, -6, -maximum},
       {maximum, -308, std::numeric_limits<double>::infinity()},
@@ -298,6 +338,9 @@ TEST_P(RoundTest, floatingPointCoarseScales) {
       {1.35e24f, -23, 1.4e24f},
       {-1.35e24f, -23, -1.4e24f},
       {std::numeric_limits<float>::max(), -38, 3e38f},
+      {std::numeric_limits<float>::max(),
+       -35,
+       std::numeric_limits<float>::infinity()},
   });
 }
 
@@ -345,6 +388,15 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
   };
   check.template operator()<float>();
   check.template operator()<double>();
+  // The rounded decimal is below a REAL midpoint but rounds to it in DOUBLE.
+  checkFloatingPointRows<float>({
+      {0x1.5c87fap-84f, 32, 0x1.5c87fap-84f},
+      {-0x1.5c87fap-84f, 32, -0x1.5c87fap-84f},
+      {std::numeric_limits<float>::denorm_min(), 44, 0.0f},
+      {std::numeric_limits<float>::denorm_min(),
+       45,
+       std::numeric_limits<float>::denorm_min()},
+  });
   checkFloatingPointRows<double>({
       {1.26e-310, 311, 1.3e-310},
       {-1.26e-310, 311, -1.3e-310},
@@ -367,6 +419,29 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
 }
 
 TEST_P(RoundTest, floatingPointZeroSigns) {
+  const auto checkIntegralZero = [this]<typename T>() {
+    for (const int32_t scale :
+         {0, 2, 23, 308, 309, 323, 324, std::numeric_limits<int32_t>::max()}) {
+      auto input = makeRowVector(
+          {makeFlatVector<T>({T{0}, -T{0}}),
+           makeFlatVector<int32_t>({scale, scale})});
+      for (const auto& expression :
+           {std::string{"round(c0, c1)"},
+            fmt::format("round(c0, cast({} as integer))", scale)}) {
+        for (const auto& result :
+             {evaluate<SimpleVector<T>>(expression, input),
+              evaluateSimplified<SimpleVector<T>>(expression, input)}) {
+          for (vector_size_t row = 0; row < result->size(); ++row) {
+            EXPECT_EQ(result->valueAt(row), 0);
+            EXPECT_FALSE(std::signbit(result->valueAt(row)));
+          }
+        }
+      }
+    }
+  };
+  checkIntegralZero.template operator()<float>();
+  checkIntegralZero.template operator()<double>();
+
   for (const auto value : {-0.0, -0.1}) {
     const auto result =
         evaluateOnce<double, double>("round(c0)", value).value();
