@@ -29,6 +29,7 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -301,6 +302,25 @@ TEST_F(CursorTest, errorReleasesBlockedProducer) {
       [&] { cursor->moveNext(&future); },
       testing::ThrowsMessage<std::runtime_error>(
           testing::StrEq("injected task error")));
+}
+
+TEST_F(CursorTest, cursorDestructionUnblocksProducersBeforeSinkClosure) {
+  constexpr int32_t kNumDrivers = 3;
+  folly::ManualExecutor executor;
+  auto cursor = makeBlockedCursor(executor, kNumDrivers);
+  auto task = cursor->task();
+
+  // Keep the sinks open during cancellation so only queue closure can unblock
+  // the producers.
+  task->requestPause().wait();
+  cursor.reset();
+  EXPECT_FALSE(task->allDriversClosedFuture().isReady());
+  task->testingVisitDrivers(
+      [](Driver* driver) { EXPECT_FALSE(driver->state().hasBlockingFuture); });
+
+  Task::resume(task);
+  executor.drain();
+  assertProducersReleased(*task, kNumDrivers);
 }
 
 DEBUG_ONLY_TEST_F(CursorTest, producerCompletionPreservesBackpressure) {

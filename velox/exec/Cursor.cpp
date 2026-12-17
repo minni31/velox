@@ -18,6 +18,7 @@
 
 #include <folly/OperationCancelled.h>
 #include <folly/Synchronized.h>
+#include <folly/container/F14Map.h>
 #include <folly/system/HardwareConcurrency.h>
 #include <filesystem>
 #include <optional>
@@ -32,11 +33,8 @@ namespace {
 
 class TaskQueue {
  public:
-  // Keeps a producer's backpressure promise reachable from its close callback.
-  struct Producer {
-    // Guarded by the queue's mutex.
-    ContinuePromise unblockPromise{ContinuePromise::makeEmpty()};
-  };
+  // Identifies a sink across its output and close callbacks.
+  struct Producer {};
 
   struct TaskQueueEntry {
     RowVectorPtr vector;
@@ -84,8 +82,8 @@ class TaskQueue {
   }
 
  private:
-  // Removes the pending promises while holding 'mutex_' for later fulfillment.
-  std::vector<ContinuePromise> takeProducerPromisesLocked();
+  using ProducerPromises =
+      folly::F14FastMap<std::shared_ptr<Producer>, ContinuePromise>;
 
   // Owns the vectors in 'queue_', hence must be declared first.
   std::shared_ptr<velox::memory::MemoryPool> pool_;
@@ -100,7 +98,7 @@ class TaskQueue {
   // adding the result.
   uint64_t maxBytes_;
   std::mutex mutex_;
-  std::vector<std::shared_ptr<Producer>> blockedProducers_;
+  ProducerPromises producerPromises_;
   bool consumerBlocked_{false};
   ContinuePromise consumerPromise_{ContinuePromise::makeEmpty()};
   bool closed_{false};
@@ -128,8 +126,11 @@ exec::BlockingReason TaskQueue::enqueue(
       } else {
         ++producersFinished_;
         // Release the closed producer even if the consumer never reads again.
-        unblockProducer = std::move(producer->unblockPromise);
-        std::erase(blockedProducers_, producer);
+        if (auto pending = producerPromises_.find(producer);
+            pending != producerPromises_.end()) {
+          unblockProducer = std::move(pending->second);
+          producerPromises_.erase(pending);
+        }
       }
       // Only wake a blocked consumer once all producers have finished or all
       // have drained. A producer-done signal from just one of several producers
@@ -176,9 +177,9 @@ exec::BlockingReason TaskQueue::enqueue(
     if (totalBytes_ > maxBytes_) {
       auto [unblockPromise, unblockFuture] =
           makeVeloxContinuePromiseContract("TaskQueue::enqueue");
-      VELOX_CHECK(!producer->unblockPromise.valid());
-      producer->unblockPromise = std::move(unblockPromise);
-      blockedProducers_.push_back(producer);
+      VELOX_CHECK(
+          producerPromises_.try_emplace(producer, std::move(unblockPromise))
+              .second);
       *future = std::move(unblockFuture);
       reason = exec::BlockingReason::kWaitForConsumer;
     }
@@ -191,7 +192,7 @@ exec::BlockingReason TaskQueue::enqueue(
 
 RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
   RowVectorPtr vector;
-  std::vector<ContinuePromise> mayContinue;
+  ProducerPromises mayContinue;
   {
     std::lock_guard<std::mutex> l(mutex_);
     if (closed_) {
@@ -204,7 +205,7 @@ RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
       totalBytes_ -= result.bytes;
       vector = std::move(result.vector);
       if (totalBytes_ < maxBytes_ / 2) {
-        mayContinue = takeProducerPromisesLocked();
+        mayContinue.swap(producerPromises_);
       }
     } else if (
         numProducers_.has_value() && producersFinished_ == numProducers_) {
@@ -226,7 +227,7 @@ RowVectorPtr TaskQueue::dequeue(velox::ContinueFuture& future) {
     }
   }
   // outside of 'mutex_'
-  for (auto& promise : mayContinue) {
+  for (auto& [producer, promise] : mayContinue) {
     promise.setValue();
   }
   return vector;
@@ -244,34 +245,25 @@ bool TaskQueue::finishDrain() {
 }
 
 void TaskQueue::close() {
-  std::vector<ContinuePromise> unblockProducers;
+  ProducerPromises unblockProducers;
   ContinuePromise wakeConsumer{ContinuePromise::makeEmpty()};
   {
     std::lock_guard<std::mutex> l(mutex_);
     closed_ = true;
-    unblockProducers = takeProducerPromisesLocked();
+    // Detach promises without allocating during cursor destruction.
+    unblockProducers.swap(producerPromises_);
 
     if (consumerBlocked_) {
       consumerBlocked_ = false;
       wakeConsumer = std::move(consumerPromise_);
     }
   }
-  for (auto& promise : unblockProducers) {
+  for (auto& [producer, promise] : unblockProducers) {
     promise.setValue();
   }
   if (wakeConsumer.valid()) {
     wakeConsumer.setValue();
   }
-}
-
-std::vector<ContinuePromise> TaskQueue::takeProducerPromisesLocked() {
-  std::vector<ContinuePromise> promises;
-  promises.reserve(blockedProducers_.size());
-  for (auto& producer : blockedProducers_) {
-    promises.push_back(std::move(producer->unblockPromise));
-  }
-  blockedProducers_.clear();
-  return promises;
 }
 
 bool TaskQueue::hasNext() {
