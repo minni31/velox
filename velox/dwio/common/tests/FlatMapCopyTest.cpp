@@ -206,6 +206,67 @@ TEST_F(FlatMapCopyTest, nullConstantArrays) {
   result->validate();
 }
 
+TEST_F(FlatMapCopyTest, nullRowsWithNestedCollections) {
+  auto source = makeRowVector(
+      {
+          makeArrayVectorFromJson<int64_t>(
+              {"[10, 11]", "[20]", "[30]", "[40]"}),
+          makeRowVector({
+              makeMapVectorFromJson<int64_t, int64_t>(
+                  {R"({"1": 10})",
+                   R"({"2": 20})",
+                   R"({"3": 30})",
+                   R"({"4": 40})"}),
+              makeFlatVector<StringView>({"first", "hidden", "hidden", "last"}),
+          }),
+      },
+      [](vector_size_t row) { return row == 1 || row == 2; });
+  const auto& type = source->type();
+
+  for (bool bulkCopy : {false, true}) {
+    SCOPED_TRACE(bulkCopy);
+    VectorPtr result;
+    initializeVector(result, type, *pool(), {source.get()});
+    const auto copyRows = [&](vector_size_t start, vector_size_t count) {
+      if (bulkCopy) {
+        copy(type, *result, start, *source, start, count);
+      } else {
+        for (auto row = start; row < start + count; ++row) {
+          copyOne(type, *result, row, *source, row);
+        }
+      }
+    };
+
+    auto* resultRow = result->as<RowVector>();
+    auto* array = resultRow->childAt(0)->as<ArrayVector>();
+    auto* nestedRow = resultRow->childAt(1)->as<RowVector>();
+    auto* map = nestedRow->childAt(0)->as<MapVector>();
+    copyRows(0, 1);
+    // Use nonzero sentinels to verify null rows initialize empty child ranges.
+    for (auto* collection :
+         {static_cast<ArrayVectorBase*>(array),
+          static_cast<ArrayVectorBase*>(map)}) {
+      std::fill_n(
+          const_cast<vector_size_t*>(collection->rawOffsets()) + 1, 2, 10);
+      std::fill_n(
+          const_cast<vector_size_t*>(collection->rawSizes()) + 1, 2, 10);
+    }
+
+    copyRows(1, 2);
+    for (vector_size_t row = 1; row <= 2; ++row) {
+      ASSERT_EQ(array->rawOffsets()[row], 2);
+      ASSERT_EQ(array->rawSizes()[row], 0);
+      ASSERT_EQ(map->rawOffsets()[row], 1);
+      ASSERT_EQ(map->rawSizes()[row], 0);
+      EXPECT_TRUE(nestedRow->childAt(1)->isNullAt(row));
+    }
+
+    copyRows(3, 1);
+    velox::test::assertEqualVectors(source, result);
+    result->validate();
+  }
+}
+
 TEST_F(FlatMapCopyTest, dictionaryArrayElementCapacity) {
   static constexpr vector_size_t kArraySize = 64;
   auto alphabet = makeArrayVector<int64_t>(

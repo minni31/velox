@@ -17,6 +17,7 @@
 #include "velox/dwio/common/FlatMapHelper.h"
 
 #include <folly/container/F14Set.h>
+#include <algorithm>
 
 #include "velox/dwio/common/exception/Exceptions.h"
 #include "velox/vector/DictionaryVector.h"
@@ -585,6 +586,50 @@ vector_size_t nextChildOffset(T& target, vector_size_t index) {
   return target.rawOffsets()[index] + target.rawSizes()[index];
 }
 
+namespace {
+
+// Keep offsets defined across null entries for the next append.
+void initializeEmptyOffsets(
+    ArrayVectorBase& target,
+    vector_size_t targetIndex,
+    vector_size_t count) {
+  const auto childOffset = nextChildOffset(target, targetIndex);
+  std::fill_n(
+      const_cast<vector_size_t*>(target.rawOffsets()) + targetIndex,
+      count,
+      childOffset);
+  std::fill_n(
+      const_cast<vector_size_t*>(target.rawSizes()) + targetIndex, count, 0);
+}
+
+// Mark hidden fields null so their uninitialized values are never read.
+void initializeNullRowChildren(
+    RowVector& target,
+    vector_size_t targetIndex,
+    vector_size_t count) {
+  const auto end = targetIndex + count;
+  for (const auto& child : target.children()) {
+    child->BaseVector::resize(end, false);
+    bits::fillBits(child->mutableRawNulls(), targetIndex, end, bits::kNull);
+    child->resetDataDependentFlags(nullptr);
+    switch (child->typeKind()) {
+      case TypeKind::ARRAY:
+      case TypeKind::MAP:
+        initializeEmptyOffsets(
+            static_cast<ArrayVectorBase&>(*child), targetIndex, count);
+        break;
+      case TypeKind::ROW:
+        initializeNullRowChildren(
+            static_cast<RowVector&>(*child), targetIndex, count);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+} // namespace
+
 // copy offsets/lengths from source vector to target
 template <typename T>
 vector_size_t copyOffsets(
@@ -643,16 +688,8 @@ void copyOffsetsFromConstInput(
   VELOX_DEBUG_ONLY const auto nullCount =
       copyNulls(target, targetIndex, source, sourceIndex, count);
   VELOX_DCHECK_EQ(nullCount, count, "Expecting constant null vector input");
-  // We cannot track the last non-null index efficiently across copy
-  // invocations. In order to make it easier for computing child offset, we
-  // always fill offset/length even if value is null.
-  auto tgtOffsets = const_cast<vector_size_t*>(target.rawOffsets());
-  auto tgtSizes = const_cast<vector_size_t*>(target.rawSizes());
-  auto childOffset = nextChildOffset(target, targetIndex);
-  for (vector_size_t i = 0; i < count; ++i) {
-    auto index = targetIndex + i;
-    tgtOffsets[index] = childOffset;
-    tgtSizes[index] = 0;
+  if (count > 0) {
+    initializeEmptyOffsets(target, targetIndex, count);
   }
 }
 
@@ -777,19 +814,24 @@ void copyImpl<TypeKind::ROW>(
     const BaseVector& source,
     vector_size_t sourceIndex,
     vector_size_t count) {
-  if (copyNulls(target, targetIndex, source, sourceIndex, count) != count) {
-    auto& src = static_cast<const RowVector&>(source);
-    auto& tgt = static_cast<RowVector&>(target);
-    auto& rowType = static_cast<const RowType&>(*type);
-    for (size_t i = 0; i < src.childrenSize(); ++i) {
-      copy(
-          rowType.childAt(i),
-          *tgt.childAt(i),
-          targetIndex,
-          *src.childAt(i),
-          sourceIndex,
-          count);
+  auto& targetRow = static_cast<RowVector&>(target);
+  if (copyNulls(target, targetIndex, source, sourceIndex, count) == count) {
+    if (count > 0) {
+      initializeNullRowChildren(targetRow, targetIndex, count);
     }
+    return;
+  }
+
+  const auto& sourceRow = static_cast<const RowVector&>(source);
+  const auto& rowType = type->asRow();
+  for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
+    copy(
+        rowType.childAt(i),
+        *targetRow.childAt(i),
+        targetIndex,
+        *sourceRow.childAt(i),
+        sourceIndex,
+        count);
   }
 }
 
@@ -937,12 +979,7 @@ void copyOffsetFromConstInput(
     const BaseVector& source,
     vector_size_t sourceIndex) {
   copyNull(target, targetIndex, source, sourceIndex);
-  // We cannot track the last non-null index efficiently across copy
-  // invocations. In order to make it easier for computing child offset, we
-  // always fill offset/length even if value is null.
-  const_cast<vector_size_t*>(target.rawOffsets())[targetIndex] =
-      nextChildOffset(target, targetIndex);
-  const_cast<vector_size_t*>(target.rawSizes())[targetIndex] = 0;
+  initializeEmptyOffsets(target, targetIndex, 1);
 }
 
 template <>
@@ -1001,19 +1038,21 @@ void copyOneImpl<TypeKind::ROW>(
     vector_size_t targetIndex,
     const BaseVector& source,
     vector_size_t sourceIndex) {
-  // copy value if not null
-  if (!copyNull(target, targetIndex, source, sourceIndex)) {
-    auto& src = static_cast<const RowVector&>(source);
-    auto& tgt = static_cast<RowVector&>(target);
-    auto& rowType = static_cast<const RowType&>(*type);
-    for (size_t i = 0; i < src.childrenSize(); ++i) {
-      copyOne(
-          rowType.childAt(i),
-          *tgt.childAt(i),
-          targetIndex,
-          *src.childAt(i),
-          sourceIndex);
-    }
+  auto& targetRow = static_cast<RowVector&>(target);
+  if (copyNull(target, targetIndex, source, sourceIndex)) {
+    initializeNullRowChildren(targetRow, targetIndex, 1);
+    return;
+  }
+
+  const auto& sourceRow = static_cast<const RowVector&>(source);
+  const auto& rowType = type->asRow();
+  for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
+    copyOne(
+        rowType.childAt(i),
+        *targetRow.childAt(i),
+        targetIndex,
+        *sourceRow.childAt(i),
+        sourceIndex);
   }
 }
 
