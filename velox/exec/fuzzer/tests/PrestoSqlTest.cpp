@@ -18,6 +18,7 @@
 #include <tuple>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/memory/Memory.h"
 #include "velox/exec/fuzzer/PrestoSql.h"
 
 namespace facebook::velox::exec::test {
@@ -366,6 +367,16 @@ TEST(PrestoSqlTest, toCallInputsSql) {
 }
 
 TEST(PrestoSqlTest, toConstantSql) {
+  memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+  auto pool = memory::memoryManager()->addLeafPool("PrestoSqlTest");
+
+  EXPECT_EQ(
+      toConstantSql(core::ConstantTypedExpr(BIGINT(), int64_t{128})),
+      "BIGINT '128'");
+  EXPECT_EQ(
+      toConstantSql(
+          core::ConstantTypedExpr(BIGINT(), int64_t{9'007'199'254'740'993LL})),
+      "BIGINT '9007199254740993'");
   EXPECT_EQ(
       toConstantSql(core::ConstantTypedExpr(INTERVAL_YEAR_MONTH(), 123)),
       "INTERVAL '10-3' YEAR TO MONTH");
@@ -377,17 +388,23 @@ TEST(PrestoSqlTest, toConstantSql) {
           core::ConstantTypedExpr(
               VARBINARY(), Variant::binary(std::string("\0\x80\xff", 3)))),
       "X'0080ff'");
+  const auto vectorBackedArray = BaseVector::createConstant(
+      ARRAY(BIGINT()), Variant::array({int64_t{1}, int64_t{2}}), 1, pool.get());
+  EXPECT_EQ(
+      toConstantSql(core::ConstantTypedExpr(vectorBackedArray)),
+      "cast(ARRAY[BIGINT '1', BIGINT '2'] as ARRAY(BIGINT))");
+
   const std::vector<std::tuple<TypePtr, Variant, std::string>> cases{
       {ARRAY(BIGINT()),
        Variant::array({int64_t(1), int64_t(2)}),
-       "cast(ARRAY[1, 2] as ARRAY(BIGINT))"},
+       "cast(ARRAY[BIGINT '1', BIGINT '2'] as ARRAY(BIGINT))"},
       {ARRAY(BIGINT()), Variant::array({}), "cast(ARRAY[] as ARRAY(BIGINT))"},
       {ARRAY(BIGINT()),
        Variant::null(TypeKind::ARRAY),
        "cast(null as ARRAY(BIGINT))"},
       {ARRAY(BIGINT()),
        Variant::array({int64_t(1), Variant::null(TypeKind::BIGINT)}),
-       "cast(ARRAY[1, cast(null as BIGINT)] as ARRAY(BIGINT))"},
+       "cast(ARRAY[BIGINT '1', cast(null as BIGINT)] as ARRAY(BIGINT))"},
       {ARRAY(DECIMAL(10, 2)),
        Variant::array(
            {int64_t(123), int64_t(-5), Variant::null(TypeKind::BIGINT)}),
@@ -400,19 +417,22 @@ TEST(PrestoSqlTest, toConstantSql) {
        "as ARRAY(DECIMAL(25, 2)))"},
       {MAP(BIGINT(), VARCHAR()),
        Variant::map({{int64_t(1), Variant("a'b")}}),
-       "cast(MAP(ARRAY[1], ARRAY['a''b']) as MAP(BIGINT, VARCHAR))"},
+       "cast(MAP(ARRAY[BIGINT '1'], ARRAY['a''b']) as MAP(BIGINT, VARCHAR))"},
       {MAP(BIGINT(), VARCHAR()),
        Variant::map({}),
-       "cast(MAP(ARRAY[], ARRAY[]) as MAP(BIGINT, VARCHAR))"},
+       "cast(MAP(cast(ARRAY[] as ARRAY(BIGINT)), "
+       "cast(ARRAY[] as ARRAY(VARCHAR))) as MAP(BIGINT, VARCHAR))"},
       {MAP(BIGINT(), VARCHAR()),
        Variant::map({{int64_t(1), Variant::null(TypeKind::VARCHAR)}}),
-       "cast(MAP(ARRAY[1], ARRAY[cast(null as VARCHAR)]) as MAP(BIGINT, VARCHAR))"},
+       "cast(MAP(ARRAY[BIGINT '1'], ARRAY[cast(null as VARCHAR)]) "
+       "as MAP(BIGINT, VARCHAR))"},
       {ROW("a", BIGINT()),
        Variant::row({int64_t(3)}),
-       "cast(ROW(3) as ROW(a BIGINT))"},
+       "cast(ROW(BIGINT '3') as ROW(a BIGINT))"},
       {ROW("a", ARRAY(BIGINT())),
        Variant::row({Variant::array({int64_t(1), int64_t(2)})}),
-       "cast(ROW(cast(ARRAY[1, 2] as ARRAY(BIGINT))) as ROW(a ARRAY(BIGINT)))"},
+       "cast(ROW(cast(ARRAY[BIGINT '1', BIGINT '2'] as ARRAY(BIGINT))) "
+       "as ROW(a ARRAY(BIGINT)))"},
   };
   for (const auto& [type, value, expected] : cases) {
     SCOPED_TRACE(expected);

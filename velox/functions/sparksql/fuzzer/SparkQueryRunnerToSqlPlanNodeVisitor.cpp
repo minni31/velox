@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <optional>
 
 #include <folly/String.h>
@@ -35,6 +36,10 @@ std::optional<std::string> toSparkTypeSql(const TypePtr& type) {
   }
   if (type->isDate()) {
     return "DATE";
+  }
+  if (type->isPrimitiveType() &&
+      !type->equivalent(*createScalarType(type->kind()))) {
+    return std::nullopt;
   }
   switch (type->kind()) {
     case TypeKind::BOOLEAN:
@@ -101,7 +106,11 @@ std::optional<std::string> toSparkConstantSql(
     VELOX_CHECK_EQ(timestamp.getNanos() % 1'000, 0);
     VELOX_CHECK(timestamp >= Timestamp::minMicros());
     VELOX_CHECK(timestamp <= Timestamp::maxMicros());
-    return fmt::format("timestamp_micros({})", timestamp.toMicros());
+    const auto micros = timestamp.toMicros();
+    if (micros == std::numeric_limits<int64_t>::min()) {
+      return fmt::format("timestamp_micros(cast('{}' as BIGINT))", micros);
+    }
+    return fmt::format("timestamp_micros({})", micros);
   }
   if (type->isVarchar() || type->isVarbinary()) {
     const auto& bytes = type->isVarbinary() ? value.value<TypeKind::VARBINARY>()
@@ -153,6 +162,16 @@ std::optional<std::string> toSparkConstantSql(
   if (type->isDate()) {
     return fmt::format("DATE '{}'", literal);
   }
+  if ((type->isTinyint() &&
+       value.value<int8_t>() == std::numeric_limits<int8_t>::min()) ||
+      (type->isSmallint() &&
+       value.value<int16_t>() == std::numeric_limits<int16_t>::min()) ||
+      (type->isInteger() &&
+       value.value<int32_t>() == std::numeric_limits<int32_t>::min()) ||
+      (type->isBigint() &&
+       value.value<int64_t>() == std::numeric_limits<int64_t>::min())) {
+    return fmt::format("cast('{}' as {})", literal, *typeSql);
+  }
   if (type->isDecimal()) {
     return fmt::format("cast({}BD as {})", literal, *typeSql);
   }
@@ -175,6 +194,18 @@ std::optional<std::string> toSparkConstantSql(
   return literal + suffix;
 }
 
+bool containsConstant(const core::TypedExprPtr& expression) {
+  if (std::dynamic_pointer_cast<const core::ConstantTypedExpr>(expression)) {
+    return true;
+  }
+  for (const auto& input : expression->inputs()) {
+    if (containsConstant(input)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<std::string> toSparkAggregateCallSql(
     const core::AggregationNode::Aggregate& aggregate) {
   std::stringstream sql;
@@ -194,6 +225,9 @@ std::optional<std::string> toSparkAggregateCallSql(
       }
       sql << *constantSql;
     } else {
+      if (containsConstant(inputs[i])) {
+        return std::nullopt;
+      }
       exec::test::toCallInputsSql({inputs[i]}, sql);
     }
   }
@@ -279,6 +313,10 @@ void SparkQueryRunnerToSqlPlanNodeVisitor::visit(
   for (auto i = 0; i < node.names().size(); ++i) {
     exec::test::appendComma(i, sql);
     auto projection = node.projections()[i];
+    if (containsConstant(projection)) {
+      visitorContext.sql = std::nullopt;
+      return;
+    }
     if (auto field =
             std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
                 projection)) {

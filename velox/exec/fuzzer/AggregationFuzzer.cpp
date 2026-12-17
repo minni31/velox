@@ -15,6 +15,8 @@
  */
 #include "velox/exec/fuzzer/AggregationFuzzer.h"
 
+#include <algorithm>
+
 #include <boost/random/uniform_int_distribution.hpp>
 
 #include "velox/common/base/Portability.h"
@@ -55,17 +57,8 @@ class AggregationFuzzer : public AggregationFuzzerBase {
   AggregationFuzzer(
       AggregateFunctionSignatureMap signatureMap,
       size_t seed,
-      const std::unordered_set<std::string>& functionsRequireSortedInput,
-      const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-          customVerificationFunctions,
-      const std::unordered_set<std::string>& skipReferenceFunctions,
-      const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-          customInputGenerators,
+      const AggregationFuzzerOptions& options,
       const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-      VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-      const std::unordered_map<std::string, std::string>& queryConfigs,
-      const std::unordered_map<std::string, std::string>& hiveConfigs,
-      bool orderableGroupKeys,
       std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner);
 
   void go();
@@ -204,7 +197,7 @@ class AggregationFuzzer : public AggregationFuzzerBase {
   bool isReferenceVerificationSkipped(const core::PlanNodePtr& plan) const;
 
   Stats stats_;
-  const std::unordered_set<std::string> skipReferenceFunctions_;
+  std::unordered_set<std::string> skipReferenceFunctions_;
   const std::unordered_map<std::string, DataSpec> functionDataSpec_;
   const std::unordered_set<std::string> functionsRequireSortedInput_;
 };
@@ -213,31 +206,15 @@ class AggregationFuzzer : public AggregationFuzzerBase {
 void aggregateFuzzer(
     AggregateFunctionSignatureMap signatureMap,
     size_t seed,
-    const std::unordered_set<std::string>& functionsRequireSortedInput,
-    const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-        customVerificationFunctions,
-    const std::unordered_set<std::string>& skipReferenceFunctions,
-    const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-        customInputGenerators,
+    const AggregationFuzzerOptions& options,
     const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-    VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-    const std::unordered_map<std::string, std::string>& queryConfigs,
-    const std::unordered_map<std::string, std::string>& hiveConfigs,
-    bool orderableGroupKeys,
     const std::optional<std::string>& planPath,
     std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner) {
   auto aggregationFuzzer = AggregationFuzzer(
       std::move(signatureMap),
       seed,
-      functionsRequireSortedInput,
-      customVerificationFunctions,
-      skipReferenceFunctions,
-      customInputGenerators,
+      options,
       functionDataSpec,
-      timestampPrecision,
-      queryConfigs,
-      hiveConfigs,
-      orderableGroupKeys,
       std::move(referenceQueryRunner));
   planPath.has_value() ? aggregationFuzzer.go(planPath.value())
                        : aggregationFuzzer.go();
@@ -248,22 +225,21 @@ namespace {
 AggregationFuzzer::AggregationFuzzer(
     AggregateFunctionSignatureMap signatureMap,
     size_t seed,
-    const std::unordered_set<std::string>& functionsRequireSortedInput,
-    const std::unordered_map<std::string, std::shared_ptr<ResultVerifier>>&
-        customVerificationFunctions,
-    const std::unordered_set<std::string>& skipReferenceFunctions,
-    const std::unordered_map<std::string, std::shared_ptr<InputGenerator>>&
-        customInputGenerators,
+    const AggregationFuzzerOptions& options,
     const std::unordered_map<std::string, DataSpec>& functionDataSpec,
-    VectorFuzzer::Options::TimestampPrecision timestampPrecision,
-    const std::unordered_map<std::string, std::string>& queryConfigs,
-    const std::unordered_map<std::string, std::string>& hiveConfigs,
-    bool orderableGroupKeys,
     std::unique_ptr<ReferenceQueryRunner> referenceQueryRunner)
-    : AggregationFuzzerBase{seed, customVerificationFunctions, customInputGenerators, timestampPrecision, queryConfigs, hiveConfigs, orderableGroupKeys, std::move(referenceQueryRunner)},
-      skipReferenceFunctions_{skipReferenceFunctions},
+    : AggregationFuzzerBase{
+          seed,
+          options.customVerificationFunctions,
+          options.customInputGenerators,
+          options.timestampPrecision,
+          options.queryConfigs,
+          options.hiveConfigs,
+          options.orderableGroupKeys,
+          std::move(referenceQueryRunner)},
+      skipReferenceFunctions_{options.skipReferenceFunctions},
       functionDataSpec_{functionDataSpec},
-      functionsRequireSortedInput_{functionsRequireSortedInput} {
+      functionsRequireSortedInput_{options.functionsRequireSortedInput} {
   VELOX_CHECK(!signatureMap.empty(), "No function signatures available.");
 
   if (persistAndRunOnce_ && reproPersistPath_.empty()) {
@@ -292,6 +268,15 @@ void AggregationFuzzer::go(const std::string& planPath) {
   LOG(INFO) << "Attempting to use serialized plan at: " << planPath;
   auto planString = restoreStringFromFile(planPath.c_str());
   auto parsedPlans = folly::parseJson(planString);
+  for (const auto& obj : parsedPlans) {
+    if (obj.count("skipReferenceFunctions") == 0) {
+      continue;
+    }
+    VELOX_CHECK(obj["skipReferenceFunctions"].isArray());
+    for (const auto& function : obj["skipReferenceFunctions"]) {
+      skipReferenceFunctions_.insert(function.asString());
+    }
+  }
   std::vector<PlanWithSplits> plans(parsedPlans.size());
   std::transform(
       parsedPlans.begin(),
@@ -326,15 +311,18 @@ bool canSortInputs(const CallableSignature& signature) {
 bool supportsDistinctInputs(
     const CallableSignature& signature,
     bool orderableGroupKeys) {
-  if (signature.args.empty()) {
-    return false;
+  bool hasInputColumn = false;
+  for (auto i = 0; i < signature.args.size(); ++i) {
+    if (signature.constantArgs[i]) {
+      continue;
+    }
+    hasInputColumn = true;
+    if (orderableGroupKeys ? !signature.args[i]->isOrderable()
+                           : !signature.args[i]->isComparable()) {
+      return false;
+    }
   }
-
-  const auto& arg = signature.args.at(0);
-  if (orderableGroupKeys) {
-    return arg->isOrderable();
-  }
-  return arg->isComparable();
+  return hasInputColumn;
 }
 
 bool AggregationFuzzer::mustSortInput(
@@ -417,19 +405,20 @@ void AggregationFuzzer::go() {
       std::vector<TypePtr> argTypes;
       std::vector<std::string> argNames;
       std::vector<std::string> sortingKeys;
-      auto arguments = makeNames(signature.args.size());
+      auto callArguments = makeNames(signature.args.size());
       for (auto i = 0; i < signature.args.size(); ++i) {
         if (signature.constantArgs[i]) {
-          arguments[i] = fmt::format("__complex_constant({})", arguments[i]);
+          callArguments[i] =
+              fmt::format("__complex_constant({})", callArguments[i]);
         } else {
           argTypes.push_back(signature.args[i]);
-          argNames.push_back(arguments[i]);
-          sortingKeys.push_back(arguments[i]);
+          argNames.push_back(callArguments[i]);
+          sortingKeys.push_back(callArguments[i]);
         }
       }
       auto call = makeFunctionCall(
           signature.name,
-          arguments,
+          callArguments,
           sortedInputs,
           distinctInputs,
           false,
@@ -454,6 +443,10 @@ void AggregationFuzzer::go() {
         groupingKeys = generateKeys("g", argNames, argTypes);
       }
 
+      if (argTypes.empty()) {
+        argNames.push_back("fuzzer_row");
+        argTypes.push_back(BIGINT());
+      }
       auto input =
           generateInputData(argNames, argTypes, signature, groupingKeys);
       auto [convertedInput, projections] =
@@ -887,7 +880,7 @@ bool AggregationFuzzer::verifyAggregation(
   }
 
   if (persistAndRunOnce_) {
-    persistReproInfo(plans, reproPersistPath_);
+    persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
   }
 
   return compareEquivalentPlanResults(
@@ -1072,7 +1065,8 @@ void AggregationFuzzer::verifyAggregation(
   aggregateStrings.reserve(numAggregates);
 
   bool customVerification = false;
-  std::vector<std::shared_ptr<ResultVerifier>> customVerifiers(numAggregates);
+  std::vector<std::shared_ptr<ResultVerifier>> customVerifiers;
+  customVerifiers.reserve(numAggregates);
   for (auto aggregate : node->aggregates()) {
     aggregateStrings.push_back(aggregate.call->toString());
 
@@ -1087,13 +1081,15 @@ void AggregationFuzzer::verifyAggregation(
   }
 
   std::optional<MaterializedRowMultiset> expectedResult;
-  if (isReferenceVerificationSkipped(plan)) {
-    ++stats_.numVerificationSkipped;
-  } else if (!customVerification) {
-    auto referenceResult =
-        computeReferenceResults(plan, referenceQueryRunner_.get());
-    stats_.updateReferenceQueryStats(referenceResult.second);
-    expectedResult = referenceResult.first;
+  if (resultOrError.result != nullptr) {
+    if (isReferenceVerificationSkipped(plan)) {
+      ++stats_.numReferenceVerificationExcluded;
+    } else if (!customVerification) {
+      auto referenceResult =
+          computeReferenceResults(plan, referenceQueryRunner_.get());
+      stats_.updateReferenceQueryStats(referenceResult.second);
+      expectedResult = referenceResult.first;
+    }
   }
 
   if (expectedResult && resultOrError.result) {
@@ -1107,6 +1103,14 @@ void AggregationFuzzer::verifyAggregation(
 
   // Test all plans.
   testPlans(plans, customVerification, customVerifiers, resultOrError);
+  if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
+      customVerification &&
+      std::any_of(
+          customVerifiers.begin(),
+          customVerifiers.end(),
+          [](const auto& verifier) { return verifier != nullptr; })) {
+    ++stats_.numCustomVerified;
+  }
 }
 
 void AggregationFuzzer::Stats::print(size_t numIterations) const {
@@ -1129,6 +1133,7 @@ bool AggregationFuzzer::isReferenceVerificationSkipped(
     return false;
   }
 
+  std::string excludedFunction;
   const auto* excluded = core::PlanNode::findFirstNode(
       plan.get(), [&](const core::PlanNode* node) {
         const auto* aggregation =
@@ -1138,13 +1143,15 @@ bool AggregationFuzzer::isReferenceVerificationSkipped(
         }
         for (const auto& aggregate : aggregation->aggregates()) {
           if (skipReferenceFunctions_.count(aggregate.call->name()) > 0) {
+            excludedFunction = aggregate.call->name();
             return true;
           }
         }
         return false;
       });
   if (excluded != nullptr) {
-    LOG(INFO) << "Skipping reference verification by fuzzer configuration";
+    LOG(INFO) << "Skipping reference verification by fuzzer configuration: "
+              << excludedFunction;
     return true;
   }
   return false;
@@ -1176,7 +1183,7 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
 
     if (resultOrError.result != nullptr) {
       if (isReferenceVerificationSkipped(firstPlan)) {
-        ++stats_.numVerificationSkipped;
+        ++stats_.numReferenceVerificationExcluded;
       } else if (!customVerification) {
         auto referenceResult =
             computeReferenceResults(firstPlan, referenceQueryRunner_.get());
@@ -1208,7 +1215,6 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
 
             compare(
                 resultOrError, customVerification, {customVerifier}, expected);
-            ++stats_.numVerified;
           }
         }
       }
@@ -1221,11 +1227,15 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
         resultOrError,
         maxDrivers,
         testWithSpilling);
+    if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
+        customVerification && customVerifier != nullptr) {
+      ++stats_.numCustomVerified;
+    }
 
     return resultOrError.exceptionPtr != nullptr;
   } catch (...) {
     if (!reproPersistPath_.empty()) {
-      persistReproInfo(plans, reproPersistPath_);
+      persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
     }
     throw;
   }
@@ -1325,7 +1335,7 @@ bool AggregationFuzzer::verifyDistinctAggregation(
   }
 
   if (persistAndRunOnce_) {
-    persistReproInfo(plans, reproPersistPath_);
+    persistReproInfo(plans, reproPersistPath_, skipReferenceFunctions_);
   }
 
   // Distinct aggregation must run single-threaded or data must be partitioned

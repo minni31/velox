@@ -132,7 +132,8 @@ class ConstantTypedExpr : public ITypedExpr {
   }
 
   /// Returns an owning value regardless of whether it is stored as a vector
-  /// or a Variant. Preserves nulls and all elements of complex values.
+  /// or a Variant. Complex MAP values follow Variant's key ordering and
+  /// duplicate-key behavior.
   Variant toVariant() const;
 
   /// Returns value of boolean expression, std::nullopt for null booleans.

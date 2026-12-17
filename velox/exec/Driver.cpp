@@ -30,6 +30,8 @@ using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
 
+Driver::Driver() = default;
+
 Driver::~Driver() = default;
 
 namespace {
@@ -225,7 +227,8 @@ std::optional<common::SpillConfig> DriverCtx::makeSpillConfig(
           ? std::optional<common::PrefixSortConfig>(prefixSortConfig())
           : std::nullopt,
       fileCreateConfig,
-      queryConfig.windowSpillMinReadBatchRows());
+      queryConfig.windowSpillMinReadBatchRows(),
+      queryConfig.spillPrefixSortMaxBytes());
 }
 
 std::atomic_uint64_t BlockingState::numBlockedDrivers_{0};

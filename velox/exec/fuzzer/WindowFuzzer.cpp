@@ -578,11 +578,8 @@ void WindowFuzzer::go() {
   if (FLAGS_enable_window_reference_verification) {
     // Check that at least half of the iterations were verified, either against
     // the reference DB or through custom result verifiers.
-    // stats_.numVerificationSkipped tracks the number of iterations verified
-    // through custom result verifiers.
     VELOX_CHECK_GE(
-        (stats_.numVerified + stats_.numVerificationSkipped) /
-            (double)iteration,
+        (stats_.numVerified + stats_.numCustomVerified) / (double)iteration,
         0.5);
   }
 }
@@ -772,7 +769,7 @@ bool WindowFuzzer::verifyWindow(
                   .planNode();
 
   if (persistAndRunOnce_) {
-    persistReproInfo({{plan, {}}}, reproPersistPath_);
+    persistReproInfo({{plan, {}}}, reproPersistPath_, {});
   }
 
   bool customVerifierInitialized = false;
@@ -862,7 +859,7 @@ bool WindowFuzzer::verifyWindow(
         }
       } else if (customVerifier && customVerifier->supportsVerify()) {
         LOG(INFO) << "Verification through custom verifier";
-        ++stats_.numVerificationSkipped;
+        ++stats_.numCustomVerified;
 
         VELOX_CHECK(customVerifierInitialized);
         customVerifier->verify(resultOrError.result);
@@ -885,7 +882,7 @@ bool WindowFuzzer::verifyWindow(
     return resultOrError.exceptionPtr != nullptr;
   } catch (...) {
     if (!reproPersistPath_.empty()) {
-      persistReproInfo({{plan, {}}}, reproPersistPath_);
+      persistReproInfo({{plan, {}}}, reproPersistPath_, {});
     }
     throw;
   }

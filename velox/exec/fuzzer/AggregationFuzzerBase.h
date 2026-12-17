@@ -142,9 +142,11 @@ class AggregationFuzzerBase {
     // Number of iterations where results were verified against reference DB,
     size_t numVerified{0};
 
-    // Number of iterations where reference verification was skipped because
-    // results are non-deterministic or excluded by fuzzer configuration.
-    size_t numVerificationSkipped{0};
+    // Number of iterations excluded from reference comparison by configuration.
+    size_t numReferenceVerificationExcluded{0};
+
+    // Number of iterations verified through custom result verifiers.
+    size_t numCustomVerified{0};
 
     // Number of iterations where results verification was skipped because
     // reference DB doesn't support the query.
@@ -220,8 +222,8 @@ class AggregationFuzzerBase {
       const std::vector<std::string>& groupingKeys);
 
   // Generates one-row bindings for __complex_constant expressions using the
-  // custom input generator or random constants. Returns null if the signature
-  // has no constant arguments.
+  // custom input generator or random constants. Column c<i> binds argument i.
+  // Returns null if the signature has no constant arguments.
   RowVectorPtr generateConstantInputs(const CallableSignature& signature);
 
   /// Generate a RowVector of the given types of children with an additional
@@ -337,10 +339,10 @@ void printStats(const AggregationFuzzerBase::FunctionsStats& stats);
 std::string printPercentageStat(size_t n, size_t total);
 
 // Makes an aggregation call string for the given function name and arguments.
-// Uses 'sortingKeys' for ORDER BY when provided, otherwise uses 'argNames'.
+// Uses 'sortingKeys' for ORDER BY when 'sortedInputs' is true.
 std::string makeFunctionCall(
     const std::string& name,
-    const std::vector<std::string>& argNames,
+    const std::vector<std::string>& arguments,
     bool sortedInputs,
     bool distinctInputs,
     bool ignoreNulls,
@@ -349,10 +351,11 @@ std::string makeFunctionCall(
 // Returns a list of column names from c0 to cn.
 std::vector<std::string> makeNames(size_t n);
 
-// Persists plans to files under basePath.
+// Persists plans and reference-exclusion configuration under basePath.
 void persistReproInfo(
     const std::vector<AggregationFuzzerBase::PlanWithSplits>& plans,
-    const std::string& basePath);
+    const std::string& basePath,
+    const std::unordered_set<std::string>& skipReferenceFunctions);
 
 // Returns the function name used in a WindowNode. The input `node` should be a
 // pointer to a WindowNode.

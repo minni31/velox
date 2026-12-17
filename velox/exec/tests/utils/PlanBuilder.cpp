@@ -75,6 +75,7 @@ PlanBuilder PlanBuilder::newPlan() const {
   PlanBuilder builder(planNodeIdGenerator_, pool_);
   builder.setComplexConstants(complexConstants_);
   builder.options_ = options_;
+  builder.shuffleOptions_ = shuffleOptions_;
   builder.filtersAsNode_ = filtersAsNode_;
   return builder;
 }
@@ -510,14 +511,13 @@ PlanBuilder& PlanBuilder::traceScan(
 
 PlanBuilder& PlanBuilder::exchange(
     const RowTypePtr& outputType,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NULL(planNode_, "Exchange must be the source node");
   planNode_ = std::make_shared<core::ExchangeNode>(
       nextPlanNodeId(),
       outputType,
-      std::move(serdeKind),
-      std::move(transportKind));
+      shuffleOptions.has_value() ? std::move(*shuffleOptions)
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -554,8 +554,7 @@ parseOrderByClauses(
 PlanBuilder& PlanBuilder::mergeExchange(
     const RowTypePtr& outputType,
     const std::vector<std::string>& keys,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NULL(planNode_, "MergeExchange must be the source node");
   auto [sortingKeys, sortingOrders] =
       parseOrderByClauses(keys, outputType, pool_);
@@ -565,8 +564,8 @@ PlanBuilder& PlanBuilder::mergeExchange(
       outputType,
       sortingKeys,
       sortingOrders,
-      std::move(serdeKind),
-      std::move(transportKind));
+      shuffleOptions.has_value() ? std::move(*shuffleOptions)
+                                 : shuffleOptions_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
@@ -1475,11 +1474,12 @@ PlanBuilder& PlanBuilder::fixedPoint(
 
 PlanBuilder& PlanBuilder::stateSource(
     const std::string& stateName,
+    std::vector<std::string> stateColumns,
     const RowTypePtr& outputType,
     bool delta) {
   VELOX_CHECK_NULL(planNode_, "StateSource must be the source node");
   planNode_ = std::make_shared<core::StateSourceNode>(
-      nextPlanNodeId(), stateName, outputType, delta);
+      nextPlanNodeId(), stateName, std::move(stateColumns), delta, outputType);
   return *this;
 }
 
@@ -1783,15 +1783,9 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     const std::vector<std::string>& keys,
     int numPartitions,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   return partitionedOutput(
-      keys,
-      numPartitions,
-      false,
-      outputLayout,
-      std::move(serdeKind),
-      std::move(transportKind));
+      keys, numPartitions, false, outputLayout, std::move(shuffleOptions));
 }
 
 PlanBuilder& PlanBuilder::partitionedOutput(
@@ -1799,8 +1793,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     int numPartitions,
     bool replicateNullsAndAny,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
 
@@ -1811,8 +1804,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
       replicateNullsAndAny,
       createPartitionFunctionSpec(planNode_->outputType(), keyExprs, pool_),
       outputLayout,
-      std::move(serdeKind),
-      std::move(transportKind));
+      std::move(shuffleOptions));
 }
 
 PlanBuilder& PlanBuilder::partitionedOutput(
@@ -1821,13 +1813,13 @@ PlanBuilder& PlanBuilder::partitionedOutput(
     bool replicateNullsAndAny,
     core::PartitionFunctionSpecPtr partitionFunctionSpec,
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = std::make_shared<core::PartitionedOutputNode>(
       nextPlanNodeId(),
       core::PartitionedOutputNode::Kind::kPartitioned,
@@ -1836,8 +1828,7 @@ PlanBuilder& PlanBuilder::partitionedOutput(
       replicateNullsAndAny,
       std::move(partitionFunctionSpec),
       outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
+      shuffle,
       planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
@@ -1845,39 +1836,30 @@ PlanBuilder& PlanBuilder::partitionedOutput(
 
 PlanBuilder& PlanBuilder::partitionedOutputBroadcast(
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = core::PartitionedOutputNode::broadcast(
-      nextPlanNodeId(),
-      1,
-      outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
-      planNode_);
+      nextPlanNodeId(), 1, outputType, shuffle, planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }
 
 PlanBuilder& PlanBuilder::partitionedOutputArbitrary(
     const std::vector<std::string>& outputLayout,
-    std::string serdeKind,
-    std::string transportKind) {
+    std::optional<ShuffleOptions> shuffleOptions) {
   VELOX_CHECK_NOT_NULL(
       planNode_, "PartitionedOutput cannot be the source node");
   auto outputType = outputLayout.empty()
       ? planNode_->outputType()
       : extract(planNode_->outputType(), outputLayout);
+  const auto shuffle = shuffleOptions.value_or(shuffleOptions_);
   planNode_ = core::PartitionedOutputNode::arbitrary(
-      nextPlanNodeId(),
-      outputType,
-      std::move(serdeKind),
-      std::move(transportKind),
-      planNode_);
+      nextPlanNodeId(), outputType, shuffle, planNode_);
   VELOX_CHECK(!planNode_->supportsBarrier());
   return *this;
 }

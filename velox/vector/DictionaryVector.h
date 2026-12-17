@@ -205,7 +205,7 @@ class DictionaryVector : public SimpleVector<T> {
 
   void setDictionaryValues(VectorPtr dictionaryValues) {
     dictionaryValues_->clearContainingLazyAndWrapped();
-    dictionaryValues_ = dictionaryValues;
+    dictionaryValues_ = std::move(dictionaryValues);
     initialized_ = false;
     setInternalState();
   }
@@ -215,7 +215,7 @@ class DictionaryVector : public SimpleVector<T> {
   /// the base vector is empty.
   /// If setNotNull is false then the values and isNull is undefined.
   void resize(vector_size_t size, bool setNotNull = true) override {
-    const auto oldSize = BaseVector::length_;
+    const vector_size_t oldSize = BaseVector::length_;
     if (size > oldSize) {
       BaseVector::resizeIndices(
           oldSize, size, BaseVector::pool(), indices_, &rawIndices_);

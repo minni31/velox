@@ -122,6 +122,7 @@ Generic Configuration
      - integer
      - 32MB
      - Used for backpressure to block local exchange producers when the local exchange buffer reaches or exceeds this size.
+       Must be at least 1.
    * - max_local_exchange_partition_count
      - integer
      - 2^32 - 1
@@ -134,7 +135,7 @@ Generic Configuration
      - 32MB
      - Size of buffer in the exchange client that holds data fetched from other nodes before it is processed.
        A larger buffer can increase network throughput for larger clusters and thus decrease query processing time
-       at the expense of reducing the amount of memory available for other usage.
+       at the expense of reducing the amount of memory available for other usage. Must be at least 1.
    * - min_exchange_output_batch_bytes
      - integer
      - 2MB
@@ -185,10 +186,16 @@ Generic Configuration
      - The maximum size in bytes for the task's buffered output.
        The producer Drivers are blocked when the buffered size exceeds this.
        The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+       Must be at least 1.
    * - min_table_rows_for_parallel_join_build
      - integer
      - 1000
      - The minimum number of table rows that can trigger the parallel hash join table build.
+   * - nested_loop_join_finish_early_on_empty_build
+     - bool
+     - false
+     - If true, an inner nested loop join with no build rows finishes without
+       reading its probe side.
    * - hash_probe_dynamic_filter_pushdown_enabled
      - bool
      - true
@@ -634,6 +641,10 @@ Spilling
      - false
      - Enable the prefix sort or fallback to timsort in spill. The prefix sort is faster than std::sort but requires the
        memory to build normalized prefix keys, which might have potential risk of running out of server memory.
+   * - spill_prefixsort_max_bytes
+     - integer
+     - 268435456
+     - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -1627,6 +1638,16 @@ Spark-specific Configuration
        (via an intermediate string) for values that cannot be represented exactly by floating
        point arithmetic, aligning the result with Spark. Disabled by default due to the
        significant performance regression; users sensitive to precision loss can enable it.
+   * - spark.legacy_disable_map_key_normalization
+     - bool
+     - false
+     - If false, top-level ``REAL`` and ``DOUBLE`` map keys created by Spark map-building functions, including ``map``,
+       ``map_from_arrays``, ``map_from_entries``, and ``transform_keys``, are normalized before deduplication.
+       Specifically, ``-0.0`` is normalized to ``0.0``, and all NaN values are normalized to the canonical NaN.
+       ``map_from_entries`` always returns the normalized keys, and the other functions return them only for a map
+       that has a repeated key. If true, ``-0.0`` and ``0.0`` are distinct keys, and all NaN values are still one key.
+       The flag corresponds to Spark's ``spark.sql.legacy.disableMapKeyNormalization``. ``map_concat`` is not
+       covered: it uses the shared Presto implementation.
 
 Tracing
 --------

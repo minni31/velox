@@ -24,6 +24,7 @@
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/type/Variant.h"
 #include "velox/vector/BaseVector.h"
+#include "velox/vector/FlatMapVector.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 namespace facebook::velox::core::test {
@@ -283,6 +284,11 @@ TEST_F(ConstantTypedExprTest, toVariant) {
     EXPECT_EQ(
         makeConstantNullVectorExpr(value->type())->toVariant(), nullValue);
   }
+
+  auto map = makeMapVector<int64_t, int64_t>({{{1, 2}}, {{3, 4}}});
+  auto flatMap = FlatMapVector::fromMapVector(*map);
+  auto constant = BaseVector::wrapInConstant(1, 1, flatMap);
+  EXPECT_EQ(makeConstantExpr(constant)->toVariant(), map->variantAt(1));
 }
 
 TEST_F(ConstantTypedExprTest, hashScalarTypes) {

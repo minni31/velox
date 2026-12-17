@@ -14,15 +14,19 @@
  * limitations under the License.
  */
 
+#include <cstdlib>
+#include <limits>
+
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
-#include <limits>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
+#include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
+#include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/aggregates/Register.h"
 #include "velox/functions/sparksql/fuzzer/SparkQueryRunner.h"
 #include "velox/functions/sparksql/registration/Register.h"
@@ -51,6 +55,21 @@ class SparkQueryRunnerTest : public ::testing::Test,
     velox::functions::aggregate::sparksql::registerAggregateFunctions("");
     velox::parse::registerTypeResolver();
   }
+
+  // Verifies 'queryRunner' runs queries with the Spark session config 'key'
+  // set to 'value'.
+  void assertSessionConfig(
+      fuzzer::SparkQueryRunner& queryRunner,
+      const std::string& key,
+      const std::string& value) {
+    // 'SET <key>' returns the key and its value.
+    exec::test::assertEqualResults(
+        {makeRowVector({
+            makeFlatVector<std::string>({key}),
+            makeFlatVector<std::string>({value}),
+        })},
+        queryRunner.execute(fmt::format("SET {}", key)));
+  }
 };
 
 // This test requires a Spark coordinator running at localhost, so disable it
@@ -58,7 +77,11 @@ class SparkQueryRunnerTest : public ::testing::Test,
 TEST_F(SparkQueryRunnerTest, DISABLED_basic) {
   auto aggregatePool = rootPool_->addAggregateChild("basic");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "localhost:15002", "test", "basic");
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "basic",
+      std::unordered_map<std::string, std::string>{});
 
   auto input = makeRowVector({
       makeConstant<int64_t>(1, 25),
@@ -98,7 +121,11 @@ TEST_F(SparkQueryRunnerTest, DISABLED_basic) {
 TEST_F(SparkQueryRunnerTest, DISABLED_decimal) {
   auto aggregatePool = rootPool_->addAggregateChild("decimal");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "localhost:15002", "test", "decimal");
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "decimal",
+      std::unordered_map<std::string, std::string>{});
   auto input = makeRowVector({
       makeConstant<int128_t>(123456789, 25, DECIMAL(34, 2)),
   });
@@ -125,7 +152,11 @@ TEST_F(SparkQueryRunnerTest, DISABLED_fuzzer) {
 
   auto aggregatePool = rootPool_->addAggregateChild("fuzzer");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "localhost:15002", "test", "fuzzer");
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "fuzzer",
+      std::unordered_map<std::string, std::string>{});
   auto sql = queryRunner->toSql(plan);
   ASSERT_TRUE(sql.has_value());
 
@@ -134,10 +165,49 @@ TEST_F(SparkQueryRunnerTest, DISABLED_fuzzer) {
   exec::test::assertEqualResults(sparkResults.first.value(), {veloxResults});
 }
 
+// This test requires a Spark coordinator running at localhost, so disable it
+// by default.
+TEST_F(SparkQueryRunnerTest, DISABLED_sessionConfigs) {
+  // Velox defaults: ANSI mode disabled and UTC session timezone.
+  auto aggregatePool = rootPool_->addAggregateChild("sessionConfigs");
+  auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "sessionConfigs",
+      std::unordered_map<std::string, std::string>{});
+  assertSessionConfig(*queryRunner, "spark.sql.ansi.enabled", "false");
+  assertSessionConfig(*queryRunner, "spark.sql.session.timeZone", "UTC");
+
+  // Runners with different configs share one Spark server.
+  auto ansiPool = rootPool_->addAggregateChild("sessionConfigsAnsi");
+  auto ansiQueryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
+      ansiPool.get(),
+      "localhost:15002",
+      "test",
+      "sessionConfigsAnsi",
+      std::unordered_map<std::string, std::string>{
+          {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+          {SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"},
+      });
+  assertSessionConfig(*ansiQueryRunner, "spark.sql.ansi.enabled", "true");
+  assertSessionConfig(
+      *ansiQueryRunner, "spark.sql.session.timeZone", "America/Los_Angeles");
+
+  // The configs are set before each query, so a config changed by one query
+  // does not affect the next one.
+  queryRunner->execute("SET spark.sql.ansi.enabled=true");
+  assertSessionConfig(*queryRunner, "spark.sql.ansi.enabled", "false");
+}
+
 TEST_F(SparkQueryRunnerTest, toSql) {
   auto aggregatePool = rootPool_->addAggregateChild("toSql");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "unused", "unused", "unused");
+      aggregatePool.get(),
+      "unused",
+      "unused",
+      "unused",
+      std::unordered_map<std::string, std::string>{});
 
   auto dataType = ROW({"c0", "c1", "c2"}, {DOUBLE(), DOUBLE(), BOOLEAN()});
   auto plan = exec::test::PlanBuilder()
@@ -178,18 +248,24 @@ TEST_F(SparkQueryRunnerTest, toSql) {
 TEST_F(SparkQueryRunnerTest, toSqlConstantArguments) {
   auto aggregatePool = rootPool_->addAggregateChild("toSqlConstantArguments");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "unused", "unused", "unused");
+      aggregatePool.get(),
+      "unused",
+      "unused",
+      "unused",
+      std::unordered_map<std::string, std::string>{});
 
   const std::vector<std::pair<VectorPtr, std::string>> cases{
       {makeFlatVector<bool>({true}), "true"},
       {makeFlatVector<bool>({false}), "false"},
-      {makeFlatVector<int8_t>({-128}), "-128Y"},
-      {makeFlatVector<int16_t>({-32'768}), "-32768S"},
+      {makeFlatVector<int8_t>({-128}), "cast('-128' as TINYINT)"},
+      {makeFlatVector<int16_t>({-32'768}), "cast('-32768' as SMALLINT)"},
       {makeFlatVector<int32_t>({42}), "42"},
+      {makeFlatVector<int32_t>({std::numeric_limits<int32_t>::min()}),
+       "cast('-2147483648' as INT)"},
       {makeFlatVector<int32_t>({0}, DATE()), "DATE '1970-01-01'"},
       {makeFlatVector<int64_t>({9'007'199'254'740'993LL}), "9007199254740993L"},
       {makeFlatVector<int64_t>({std::numeric_limits<int64_t>::min()}),
-       "-9223372036854775808L"},
+       "cast('-9223372036854775808' as BIGINT)"},
       {makeFlatVector<float>({0.125f}), "0.125F"},
       {makeFlatVector<double>({0.10000000000000002}), "0.10000000000000002D"},
       {makeFlatVector<double>({-0.0}), "-0D"},
@@ -216,7 +292,7 @@ TEST_F(SparkQueryRunnerTest, toSqlConstantArguments) {
       {makeNullableFlatVector<Timestamp>({std::nullopt}),
        "cast(null as TIMESTAMP)"},
       {makeFlatVector<Timestamp>({Timestamp::minMicros()}),
-       "timestamp_micros(-9223372036854775808)"},
+       "timestamp_micros(cast('-9223372036854775808' as BIGINT))"},
       {makeFlatVector<Timestamp>({Timestamp::maxMicros()}),
        "timestamp_micros(9223372036854775807)"},
       {makeFlatVector<int64_t>({123}, DECIMAL(10, 2)),
@@ -326,11 +402,19 @@ TEST_F(SparkQueryRunnerTest, toSqlConstantArguments) {
 TEST_F(SparkQueryRunnerTest, unsupportedConstantArguments) {
   auto aggregatePool = rootPool_->addAggregateChild("unsupportedConstants");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "unused", "unused", "unused");
+      aggregatePool.get(),
+      "unused",
+      "unused",
+      "unused",
+      std::unordered_map<std::string, std::string>{});
   const std::vector<VectorPtr> values{
       makeFlatVector<int128_t>({123}),
       makeArrayVector<int128_t>({{123}}),
       BaseVector::createNullConstant(ARRAY(HUGEINT()), 1, pool()),
+      makeFlatVector<int32_t>({123}, INTERVAL_YEAR_MONTH()),
+      makeFlatVector<int64_t>({123}, INTERVAL_DAY_TIME()),
+      makeFlatVector<int64_t>({123}, TIME()),
+      makeFlatVector<int64_t>({123}, TIMESTAMP_WITH_TIME_ZONE()),
   };
   for (const auto& value : values) {
     SCOPED_TRACE(value->toString());
@@ -349,26 +433,61 @@ TEST_F(SparkQueryRunnerTest, unsupportedConstantArguments) {
         result.second,
         exec::test::ReferenceQueryErrorCode::kReferenceQueryUnsupported);
   }
+
+  auto constants = makeRowVector({makeFlatVector<int64_t>({1})});
+  auto nestedConstantPlan =
+      exec::test::PlanBuilder(pool())
+          .setComplexConstants(constants)
+          .tableScan("tmp", ROW("c0", BIGINT()))
+          .singleAggregation({}, {"first(abs(__complex_constant(c0)))"})
+          .planNode();
+  EXPECT_FALSE(queryRunner->toSql(nestedConstantPlan).has_value());
 }
 
-// This test requires a Spark coordinator running at localhost, so disable it
-// by default.
-TEST_F(SparkQueryRunnerTest, DISABLED_literalArguments) {
+TEST_F(SparkQueryRunnerTest, literalArguments) {
+  const auto* coordinatorUri = std::getenv("SPARK_CONNECT_URI");
+  if (coordinatorUri == nullptr || *coordinatorUri == '\0') {
+    GTEST_SKIP() << "Set SPARK_CONNECT_URI to run the Spark literal round trip";
+  }
   auto aggregatePool = rootPool_->addAggregateChild("literalArguments");
   auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(), "localhost:15002", "test", "literalArguments");
-  queryRunner->execute("SET spark.sql.session.timeZone=America/Los_Angeles");
+      aggregatePool.get(),
+      coordinatorUri,
+      "test",
+      "literalArguments",
+      std::unordered_map<std::string, std::string>{
+          {core::QueryConfig::kSessionTimezone, "America/Los_Angeles"},
+      });
   auto constants = makeRowVector({
+      makeFlatVector<bool>({true}),
+      makeFlatVector<bool>({false}),
+      makeFlatVector<int8_t>({-128}),
+      makeFlatVector<int16_t>({-32'768}),
+      makeFlatVector<int32_t>({42}),
+      makeFlatVector<int32_t>({std::numeric_limits<int32_t>::min()}),
+      makeFlatVector<int32_t>({0}, DATE()),
       makeFlatVector<double>({0.125}),
       makeFlatVector<double>({0.99}),
-      makeFlatVector<int32_t>({42}),
+      makeFlatVector<float>({0.125F}),
+      makeFlatVector<float>({1e-5F}),
+      makeFlatVector<float>({-0.0F}),
+      makeFlatVector<float>({std::numeric_limits<float>::infinity()}),
       makeFlatVector<int64_t>({9'007'199'254'740'993LL}),
+      makeFlatVector<int64_t>({std::numeric_limits<int64_t>::min()}),
+      makeFlatVector<double>({0.10000000000000002}),
+      makeFlatVector<double>({1e-5}),
+      makeFlatVector<double>({-0.0}),
+      makeFlatVector<double>({-std::numeric_limits<double>::infinity()}),
+      makeFlatVector<double>({std::numeric_limits<double>::quiet_NaN()}),
       makeNullableFlatVector<double>({std::nullopt}),
+      makeFlatVector<int64_t>({123}, DECIMAL(10, 2)),
+      makeFlatVector<int128_t>({123}, DECIMAL(25, 2)),
       makeFlatVector<StringView>({StringView("a'b\\c\0", 6)}),
       makeFlatVector<StringView>({StringView("\0\x80\xff", 3)}, VARBINARY()),
       makeFlatVector<Timestamp>({Timestamp(0, 0)}),
       makeFlatVector<Timestamp>({Timestamp(-1, 999'999'000)}),
       makeFlatVector<Timestamp>({Timestamp(1, 234'567'000)}),
+      makeFlatVector<Timestamp>({Timestamp::minMicros()}),
       makeNullableFlatVector<Timestamp>({std::nullopt}),
       makeArrayVectorFromJson<int64_t>({"[1, null, 2]"}),
       makeArrayVector<int64_t>({{}}),
@@ -380,6 +499,8 @@ TEST_F(SparkQueryRunnerTest, DISABLED_literalArguments) {
           makeArrayVectorFromJson<int64_t>({"[1, null]"}),
           makeNullableFlatVector<StringView>({std::nullopt}),
       }),
+      makeRowVector(
+          {"a`b"}, {makeNullableFlatVector<StringView>({std::nullopt})}),
       makeRowVector({makeNullableFlatVector<int64_t>({std::nullopt})}),
       BaseVector::createNullConstant(ROW("c0", BIGINT()), 1, pool()),
   });

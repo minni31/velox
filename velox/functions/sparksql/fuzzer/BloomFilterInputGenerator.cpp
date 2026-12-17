@@ -16,39 +16,45 @@
 
 #include "velox/functions/sparksql/fuzzer/BloomFilterInputGenerator.h"
 
-namespace facebook::velox::exec::test {
+#include <boost/random/uniform_int_distribution.hpp>
 
-std::vector<VectorPtr> BloomFilterInputGenerator::generate(
+namespace facebook::velox::functions::sparksql::fuzzer {
+
+std::vector<VectorPtr> BloomFilterAggInputGenerator::generate(
     const std::vector<TypePtr>& types,
     VectorFuzzer& fuzzer,
     FuzzerGenerator&,
     memory::MemoryPool*) {
   VELOX_CHECK_EQ(types.size(), 1);
-  VELOX_CHECK(types.front()->isBigint());
+  VELOX_CHECK(types.front()->equivalent(*BIGINT()));
   return {fuzzer.fuzzNotNull(types.front())};
 }
 
-std::vector<VectorPtr> BloomFilterInputGenerator::generateConstants(
+std::vector<VectorPtr> BloomFilterAggInputGenerator::generateConstants(
     const std::vector<TypePtr>& types,
     VectorFuzzer&,
     FuzzerGenerator& rng,
     memory::MemoryPool* pool) {
   VELOX_CHECK_LE(types.size(), 2);
   for (const auto& type : types) {
-    VELOX_CHECK(type->isBigint());
+    VELOX_CHECK(type->equivalent(*BIGINT()));
   }
 
   std::vector<VectorPtr> constants;
   if (!types.empty()) {
-    const int64_t expectedNumItems = 1 + rng() % 128;
+    boost::random::uniform_int_distribution<int64_t>
+        expectedNumItemsDistribution(1, 128);
+    const auto expectedNumItems = expectedNumItemsDistribution(rng);
     constants.push_back(
         BaseVector::createConstant(BIGINT(), expectedNumItems, 1, pool));
   }
   if (types.size() > 1) {
-    const auto numBits = int64_t{64} << (rng() % 6);
+    boost::random::uniform_int_distribution<int32_t> numBitShiftDistribution(
+        0, 5);
+    const auto numBits = int64_t{64} << numBitShiftDistribution(rng);
     constants.push_back(BaseVector::createConstant(BIGINT(), numBits, 1, pool));
   }
   return constants;
 }
 
-} // namespace facebook::velox::exec::test
+} // namespace facebook::velox::functions::sparksql::fuzzer

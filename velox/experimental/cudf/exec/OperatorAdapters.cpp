@@ -34,6 +34,7 @@
 #include "velox/experimental/cudf/exec/CudfNestedLoopJoin.h"
 #include "velox/experimental/cudf/exec/CudfOrderBy.h"
 #include "velox/experimental/cudf/exec/CudfReduce.h"
+#include "velox/experimental/cudf/exec/CudfRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfTopN.h"
 #include "velox/experimental/cudf/exec/CudfTopNRowNumber.h"
 #include "velox/experimental/cudf/exec/CudfWindow.h"
@@ -66,6 +67,7 @@
 #include "velox/exec/NestedLoopJoinProbe.h"
 #include "velox/exec/OrderBy.h"
 #include "velox/exec/PartitionedOutput.h"
+#include "velox/exec/RowNumber.h"
 #include "velox/exec/StreamingAggregation.h"
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
@@ -1494,6 +1496,57 @@ class WindowAdapter : public OperatorAdapter {
   }
 };
 
+/// RowNumberAdapter - Replaces with CudfRowNumber
+class RowNumberAdapter : public OperatorAdapter {
+ public:
+  RowNumberAdapter() : OperatorAdapter("RowNumber") {}
+
+  bool canHandle(const exec::Operator* op) const override {
+    return op->is<exec::RowNumber>();
+  }
+
+  bool canRunOnGPU(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* /*ctx*/) const override {
+    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
+    if (!node) {
+      return false;
+    }
+    // cuDF would compare the raw values of custom-comparison types.
+    for (const auto& key : node->partitionKeys()) {
+      if (containsCustomComparison(key->type())) {
+        LOG_FALLBACK(
+            "RowNumber: PARTITION BY key {} uses custom comparison type {}, PlanNode id: {}",
+            key->name(),
+            key->type()->toString(),
+            planNode->id());
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool acceptsGpuInput() const override {
+    return true;
+  }
+
+  bool producesGpuOutput() const override {
+    return true;
+  }
+
+  std::vector<std::unique_ptr<exec::Operator>> createReplacements(
+      const exec::Operator* /*op*/,
+      const core::PlanNodePtr& planNode,
+      exec::DriverCtx* ctx,
+      int32_t operatorId) const override {
+    auto node = std::dynamic_pointer_cast<const core::RowNumberNode>(planNode);
+    std::vector<std::unique_ptr<exec::Operator>> result;
+    result.push_back(std::make_unique<CudfRowNumber>(operatorId, ctx, node));
+    return result;
+  }
+};
+
 /// GroupIdAdapter - Replaces with CudfGroupId
 class GroupIdAdapter : public OperatorAdapter {
  public:
@@ -1538,7 +1591,7 @@ class GroupIdAdapter : public OperatorAdapter {
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
 
 /// UcxExchangeAdapter - Keeps the operator; describes its GPU capabilities and,
-/// for a merge exchange, the sort that follows it.
+/// for a merge exchange, the CudfOrderBy that merges its pages behind it.
 ///
 /// UcxExchange itself is not a replacement produced here: it is built directly
 /// by the exec::ExchangeTransportEntry registered under
@@ -1547,10 +1600,11 @@ class GroupIdAdapter : public OperatorAdapter {
 /// operator emits CudfVectors and is not a CPU operator, which keeps it from
 /// being wrapped in conversion operators or reported as a failed replacement.
 ///
-/// A core::MergeExchangeNode additionally needs a sort behind the exchange,
-/// because UcxExchangeClient multiplexes every source into one queue and so
-/// destroys the per-source orderings exec::MergeExchange relies on. That sort
-/// is described here rather than built by the transport, so that
+/// A core::MergeExchangeNode additionally needs a CudfOrderBy behind the
+/// exchange, because UcxExchangeClient multiplexes every source into one queue
+/// and so destroys the per-source orderings exec::MergeExchange relies on; it
+/// merges the received pages (see CudfOrderBy.h). That operator is described
+/// here rather than built by the transport, so that
 /// DriverFactory::replaceOperators splices it in and renumbers the driver's
 /// operator ids -- one plan node, two operators, consecutive ids.
 class UcxExchangeAdapter : public OperatorAdapter {
@@ -1586,7 +1640,7 @@ class UcxExchangeAdapter : public OperatorAdapter {
     const auto mergeExchangeNode =
         std::dynamic_pointer_cast<const core::MergeExchangeNode>(planNode);
     if (mergeExchangeNode == nullptr) {
-      return {}; // A plain exchange needs no sort.
+      return {}; // A plain exchange needs no merge.
     }
     std::vector<std::unique_ptr<exec::Operator>> result;
     result.push_back(
@@ -1676,6 +1730,7 @@ void registerAllOperatorAdapters() {
   registry.registerAdapter(std::make_unique<CallbackSinkAdapter>());
   registry.registerAdapter(std::make_unique<PartitionedOutputAdapter>());
   registry.registerAdapter(std::make_unique<WindowAdapter>());
+  registry.registerAdapter(std::make_unique<RowNumberAdapter>());
 #ifdef VELOX_ENABLE_UCX_EXCHANGE
   registry.registerAdapter(std::make_unique<UcxExchangeAdapter>());
   registry.registerAdapter(std::make_unique<UcxPartitionedOutputAdapter>());

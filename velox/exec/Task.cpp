@@ -36,7 +36,6 @@
 #include "velox/common/time/Timer.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/ExchangeTransportRegistry.h"
-#include "velox/exec/FixedPointLoop.h"
 #include "velox/exec/HashJoinBridge.h"
 #include "velox/exec/InMemoryExchangeClient.h"
 #include "velox/exec/IndexLookupJoinBridge.h"
@@ -52,6 +51,7 @@
 #include "velox/exec/TableScan.h"
 #include "velox/exec/Task.h"
 #include "velox/exec/VectorSearchJoinBridge.h"
+#include "velox/exec/fixedpoint/FixedPointLoop.h"
 
 using facebook::velox::common::testutil::TestValue;
 
@@ -1277,6 +1277,13 @@ void Task::start(uint32_t maxDrivers, uint32_t concurrentSplitGroups) {
           maxDrivers, [self = shared_from_this()](std::exception_ptr error) {
             self->setError(error);
           });
+      // The drivers can all finish before the loop does, as when a probe over
+      // the loop's output has an empty build side.  The loop then finishes the
+      // task.
+      fixedPoint_->finishedFuture()
+          .via(&folly::InlineExecutor::instance())
+          .thenValue(
+              [self = shared_from_this()](auto&&) { self->finishIfDone(); });
     }
 
     // A task with no split groups has no grouped driver to trigger completion.
@@ -1555,7 +1562,7 @@ bool Task::initializePartitionOutput() {
           partitionedOutputNode->kind(),
           partitionedOutputNode->numPartitions(),
           numOutputDrivers,
-          partitionedOutputNode->transportOptions());
+          planFragment_.outputTransportOptions);
     } catch (...) {
       initializeError = std::current_exception();
     }
@@ -2695,10 +2702,17 @@ int Task::getOutputPipelineId() const {
 }
 
 void Task::setAllOutputConsumed() {
-  bool allFinished;
   {
     std::lock_guard<std::timed_mutex> l(mutex_);
     partitionedOutputConsumed_ = true;
+  }
+  finishIfDone();
+}
+
+void Task::finishIfDone() {
+  bool allFinished;
+  {
+    std::lock_guard<std::timed_mutex> l(mutex_);
     allFinished = checkIfFinishedLocked();
   }
 
@@ -2742,6 +2756,11 @@ void Task::closeDriversByTask(
 
 bool Task::checkIfFinishedLocked() {
   if (!isRunningLocked()) {
+    return false;
+  }
+  // Peers read the loop until it ends, so the task must outlive it even when
+  // its pipeline is done first.
+  if (fixedPoint_ != nullptr && !fixedPoint_->finished()) {
     return false;
   }
 

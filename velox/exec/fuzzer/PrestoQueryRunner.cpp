@@ -57,6 +57,13 @@ using namespace facebook::velox;
 namespace facebook::velox::exec::test {
 namespace {
 
+// Presto fails when Type.equalTo compares nested nulls, including in the
+// streaming aggregation used for a correlated IN subquery.
+bool isNestedNullComparisonError(const VeloxRuntimeError& error) {
+  return error.message().find("comparison not supported for") !=
+      std::string::npos;
+}
+
 static size_t
 writeFunction(char* data, size_t size, size_t nmemb, void* userdata) {
   std::string* response = static_cast<std::string*>(userdata);
@@ -234,6 +241,28 @@ bool PrestoQueryRunner::isSupportedDwrfType(const TypePtr& type) {
   return true;
 }
 
+bool PrestoQueryRunner::isSupportedConstantType(const TypePtr& type) {
+  if (type->isArray() || type->isMap() || type->isRow()) {
+    for (auto i = 0; i < type->size(); ++i) {
+      if (!isSupportedConstantType(type->childAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!type->isPrimitiveType()) {
+    return false;
+  }
+  return !type->isTimestamp() && !type->isTime() &&
+      !type->isIntervalYearMonth() && !type->isIntervalDayTime() &&
+      !isJsonType(type) && !isIPAddressType(type) && !isIPPrefixType(type) &&
+      !isUuidType(type) && !isTimestampWithTimeZoneType(type) &&
+      !isHyperLogLogType(type) && !isKHyperLogLogType(type) &&
+      !isTDigestType(type) && !isQDigestType(type) && !isSetDigestType(type) &&
+      !isBingTileType(type) && !isSfmSketchType(type) &&
+      !isTimeWithTimeZone(type);
+}
+
 std::pair<std::vector<RowVectorPtr>, std::vector<core::ExprPtr>>
 PrestoQueryRunner::inputProjections(
     const std::vector<RowVectorPtr>& input) const {
@@ -319,25 +348,7 @@ PrestoQueryRunner::aggregationFunctionDataSpecs() const {
 bool PrestoQueryRunner::isConstantExprSupported(
     const core::TypedExprPtr& expr) {
   if (std::dynamic_pointer_cast<const core::ConstantTypedExpr>(expr)) {
-    // TODO: support constant literals of these types. Complex-typed constant
-    // literals require support of converting them to SQL. Json, Ipaddress,
-    // Ipprefix, and Uuid can be enabled after we're able to generate valid
-    // input values, because when these types are used as the type of a constant
-    // literal in SQL, Presto implicitly invokes json_parse(),
-    // cast(x as Ipaddress), cast(x as Ipprefix) and cast(x as uuid) on it,
-    // which makes the behavior of Presto different from Velox. Timestamp
-    // constant literals require further investigation to ensure Presto uses the
-    // same timezone as Velox. Interval type cannot be used as the type of
-    // constant literals in Presto SQL.
-    auto& type = expr->type();
-    return type->isPrimitiveType() && !type->isTimestamp() && !type->isTime() &&
-        !isJsonType(type) && !type->isIntervalDayTime() &&
-        !isIPAddressType(type) && !isIPPrefixType(type) && !isUuidType(type) &&
-        !isTimestampWithTimeZoneType(type) && !isHyperLogLogType(type) &&
-        !isKHyperLogLogType(type) && !isTDigestType(type) &&
-        !isQDigestType(type) && !isSetDigestType(type) &&
-        !isBingTileType(type) && !isSfmSketchType(type) &&
-        !isTimeWithTimeZone(type);
+    return isSupportedConstantType(expr->type());
   }
   return true;
 }
@@ -458,13 +469,25 @@ PrestoQueryRunner::executeAndReturnVector(const core::PlanNodePtr& plan) {
         writeToFile(filePath, input, writerPool.get());
       }
 
-      // Run the query. If successful, delete the table.
-      auto result = execute(*sql);
+      // Skip reference comparison when Presto cannot compare nested nulls.
+      std::optional<std::vector<velox::RowVectorPtr>> result;
+      try {
+        result = execute(*sql);
+      } catch (const VeloxRuntimeError& e) {
+        if (!isNestedNullComparisonError(e)) {
+          throw;
+        }
+        LOG(WARNING) << "Skipping reference comparison: " << e.message();
+      }
       for (const auto& [tableName, _] : inputMap) {
         cleanUp(tableName);
       }
 
-      return std::make_pair(result, ReferenceQueryErrorCode::kSuccess);
+      if (!result.has_value()) {
+        return {
+            std::nullopt, ReferenceQueryErrorCode::kReferenceQueryUnsupported};
+      }
+      return {std::move(result), ReferenceQueryErrorCode::kSuccess};
     } catch (const VeloxRuntimeError& e) {
       // Throw if connection to Presto server is unsuccessful.
       if (e.message().find("Couldn't connect to server") != std::string::npos) {

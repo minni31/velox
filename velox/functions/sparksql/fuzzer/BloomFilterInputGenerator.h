@@ -17,12 +17,13 @@
 
 #include "velox/exec/fuzzer/InputGenerator.h"
 
-namespace facebook::velox::exec::test {
+namespace facebook::velox::functions::sparksql::fuzzer {
 
-/// Supplies non-null values and positive size literals for bloom_filter_agg.
+/// Supplies non-null inputs and bounded literals for bloom_filter_agg.
 /// Bounds expected items to [1, 128] and bit counts to powers of two in
 /// [64, 2'048] to limit aggregation memory use.
-class BloomFilterInputGenerator : public InputGenerator {
+class BloomFilterAggInputGenerator
+    : public facebook::velox::exec::test::InputGenerator {
  public:
   /// Generates non-null BIGINT input columns.
   std::vector<VectorPtr> generate(
@@ -41,4 +42,4 @@ class BloomFilterInputGenerator : public InputGenerator {
   void reset() override {}
 };
 
-} // namespace facebook::velox::exec::test
+} // namespace facebook::velox::functions::sparksql::fuzzer

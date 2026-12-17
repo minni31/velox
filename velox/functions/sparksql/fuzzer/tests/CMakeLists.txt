@@ -34,3 +34,14 @@ target_link_libraries(
     GTest::gtest_main
     Folly::folly
 )
+
+add_executable(bloom_filter_agg_input_generator_test BloomFilterInputGeneratorTest.cpp)
+add_test(NAME bloom_filter_agg_input_generator_test COMMAND bloom_filter_agg_input_generator_test)
+target_link_libraries(
+  bloom_filter_agg_input_generator_test
+  PRIVATE
+    velox_spark_bloom_filter_input_generator
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+)

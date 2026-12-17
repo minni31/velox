@@ -204,8 +204,7 @@ TEST_F(TableScanTest, filterScalarTypes) {
            kSize, [](vector_size_t row) { return row % 127; })});
   ASSERT_TRUE(rowType_->equivalent(*rowVector->type()));
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Match numeric literal types to their columns to keep filters pushed down.
   const std::vector<std::string> filters = {
@@ -235,8 +234,7 @@ TEST_F(TableScanTest, directBufferInputRawInputBytes) {
       makeFlatIdentityVector<int64_t>(kSize),
       makeFlatIdentityVector<int64_t>(kSize),
   });
-  createDuckDbTable({vector});
-  auto filePath = writeToFile(vector);
+  auto filePath = writeToFileAndDuckDb("tmp", vector);
 
   auto plan = PlanBuilder()
                   .startTableScan()
@@ -565,8 +563,7 @@ TEST_F(TableScanTest, timestamp) {
              return row % 5 == 0; /* null every 5 rows */
            })});
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto dataColumns = ROW({{"c0", BIGINT()}, {"c1", TIMESTAMP()}});
   auto op = tableScanNode(dataColumns);
@@ -725,25 +722,37 @@ DEBUG_ONLY_TEST_F(TableScanTest, timeLimitInGetOutput) {
 }
 
 TEST_F(TableScanTest, outputBatchRowsOverride) {
-  auto vectors = makeVectors(1, 500);
-  auto filePath = writeToFile(vectors);
+  const auto vectors = makeVectors(1, 500);
+  const auto filePath = writeToFile(vectors);
 
   constexpr uint32_t kBatchRowsOverride{100};
-  auto batches = AssertQueryBuilder(duckDbQueryRunner_)
-                     .plan(tableScanNode())
-                     .splits(makeHiveConnectorSplits({filePath}))
-                     .config(
-                         QueryConfig::kTableScanOutputBatchRowsOverride,
-                         kBatchRowsOverride)
-                     .copyResultBatches(pool());
+  std::atomic_uint64_t estimateCalls{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::connector::FileDataSource::estimatedRowSize",
+      std::function<void(int64_t*)>([&](int64_t*) { ++estimateCalls; }));
 
-  ASSERT_FALSE(batches.empty());
-  for (auto i = 0; i + 1 < batches.size(); ++i) {
-    EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+  for (const bool useSplitHint : {false, true}) {
+    SCOPED_TRACE(useSplitHint ? "split hint" : "query override");
+    auto split = makeHiveConnectorSplit(filePath);
+    if (useSplitHint) {
+      split->batchSizeHint = kBatchRowsOverride;
+    }
+    auto query = AssertQueryBuilder(duckDbQueryRunner_);
+    query.plan(tableScanNode()).split(split);
+    if (!useSplitHint) {
+      query.config(
+          QueryConfig::kTableScanOutputBatchRowsOverride, kBatchRowsOverride);
+    }
+    const auto batches = query.copyResultBatches(pool());
+
+    ASSERT_FALSE(batches.empty());
+    for (auto i = 0; i + 1 < batches.size(); ++i) {
+      EXPECT_EQ(batches[i]->size(), kBatchRowsOverride);
+    }
+    EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
+    EXPECT_EQ(estimateCalls.load(), 0);
+    assertEqualResults(vectors, batches);
   }
-  EXPECT_LE(batches.back()->size(), kBatchRowsOverride);
-
-  assertEqualResults(vectors, batches);
 }
 
 TEST_F(TableScanTest, subfieldPruningRowType) {
@@ -1480,8 +1489,7 @@ TEST_F(TableScanTest, structMatchByName) {
     const auto vector =
         makeRowVector({"id", "name", "address"}, {id, name, address});
 
-    const auto file = writeToFile(vector);
-    createDuckDbTable({vector});
+    const auto file = writeToFileAndDuckDb("tmp", vector);
 
     assertSelectUseColumnNames(
         vector->rowType(),
@@ -1567,8 +1575,7 @@ TEST_F(TableScanTest, structMatchByName) {
     const auto vector =
         makeRowVector({"id", "name", "address"}, {id, name, address});
 
-    const auto file = writeToFile(vector);
-    createDuckDbTable({vector});
+    const auto file = writeToFileAndDuckDb("tmp", vector);
 
     const auto rowType =
         ROW({"id", "name", "address"},
@@ -1604,8 +1611,7 @@ TEST_F(TableScanTest, structMatchByName) {
                 makeFlatVector<int32_t>({1, 2, 3, 4, 5}),
                 makeFlatVector<std::string>({"x", "y", "z", "u", "v"}),
             }));
-    const auto file = writeToFile(nested);
-    createDuckDbTable({nested});
+    const auto file = writeToFileAndDuckDb("tmp", nested);
 
     const auto nestedRowType =
         ROW("a", ROW({{"c", VARCHAR()}, {"b_renamed", INTEGER()}}));
@@ -1633,9 +1639,7 @@ TEST_F(TableScanTest, constDictLazy) {
            [](auto row) { return row; },
            [](auto row) { return row * 0.1; })});
 
-  auto filePath = writeToFile(rowVector);
-
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto rowType = rowVector->rowType();
 
@@ -2063,10 +2067,8 @@ DEBUG_ONLY_TEST_F(TableScanTest, tableScanSplitsAndWeights) {
 
   // Prepare leaf task for the remote exchange node to pull data from.
   auto leafTaskId = "local://leaf-0";
-  auto leafPlan = PlanBuilder()
-                      .values(vectors)
-                      .partitionedOutput({}, 1, {"c0", "c1", "c2"}, "Presto")
-                      .planNode();
+  auto leafPlan =
+      PlanBuilder().values(vectors).gather({"c0", "c1", "c2"}).planNode();
 
   core::PlanFragment planFragment{leafPlan};
   Consumer consumer = nullptr;
@@ -2088,7 +2090,7 @@ DEBUG_ONLY_TEST_F(TableScanTest, tableScanSplitsAndWeights) {
                       .hashJoin(
                           "t0 = u0",
                           builder.newPlan()
-                              .exchange(leafPlan->outputType(), "Presto")
+                              .exchange(leafPlan->outputType())
                               .capturePlanNodeId(exchangeNodeId)
                               .project({"c0 AS u0", "c1 AS u1", "c2 AS u2"})
                               .planNode(),
@@ -2479,20 +2481,18 @@ std::vector<StringView> toStringViews(const std::vector<std::string>& values) {
 
 TEST_F(TableScanTest, statsBasedSkippingBool) {
   auto rowType = ROW({{"c0", INTEGER()}, {"c1", BOOLEAN()}});
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector(
       {makeFlatVector<int32_t>(size, [](auto row) { return row; }),
        makeFlatVector<bool>(
            size, [](auto row) { return (row / 10'000) % 2 == 0; })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto runScan = [&](const std::string& filter) {
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0, c1 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0, c1 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
   auto stats = runScan("c1 = true");
@@ -2507,20 +2507,18 @@ TEST_F(TableScanTest, statsBasedSkippingBool) {
 }
 
 TEST_F(TableScanTest, statsBasedSkippingDouble) {
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector({makeFlatVector<double>(
       size, [](auto row) { return (double)(row + 0.0001); })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1.05 -> whole file should be skipped based on stats
   auto runScan = [&](const std::string& filter) {
     const auto plan =
         PlanBuilder().tableScan(ROW("c0", DOUBLE()), {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2546,13 +2544,11 @@ TEST_F(TableScanTest, statsBasedSkippingDouble) {
 }
 
 TEST_F(TableScanTest, statsBasedSkippingFloat) {
-  auto filePaths = makeFilePaths(1);
   auto size = 31'234;
   auto rowVector = makeRowVector({makeFlatVector<float>(
       size, [](auto row) { return (float)(row + 0.0001); })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1.05 -> whole file should be skipped based on stats
 
@@ -2560,7 +2556,7 @@ TEST_F(TableScanTest, statsBasedSkippingFloat) {
     const auto plan =
         PlanBuilder(pool()).tableScan(ROW("c0", REAL()), {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT c0 FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT c0 FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2587,7 +2583,6 @@ TEST_F(TableScanTest, statsBasedSkippingFloat) {
 
 // Test skipping whole file based on statistics
 TEST_F(TableScanTest, statsBasedSkipping) {
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
   std::vector<std::string> fruits = {"apple", "banana", "cherry", "grapes"};
   std::vector<StringView> fruitViews = toStringViews(fruits);
@@ -2613,8 +2608,7 @@ TEST_F(TableScanTest, statsBasedSkipping) {
              }
            })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 <= -1 -> whole file should be skipped based on stats
   auto subfieldFilters =
@@ -2636,7 +2630,7 @@ TEST_F(TableScanTest, statsBasedSkipping) {
                           .assignments(assignments)
                           .endTableScan()
                           .planNode();
-    const auto task = assertQuery(plan, filePaths, query);
+    const auto task = assertQuery(plan, {filePath}, query);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2735,7 +2729,6 @@ TEST_F(TableScanTest, statsBasedSkipping) {
 // Test skipping files and row groups containing constant values based on
 // statistics
 TEST_F(TableScanTest, statsBasedSkippingConstants) {
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
   std::vector<std::string> fruits = {"apple", "banana", "cherry", "grapes"};
   std::vector<StringView> fruitViews = toStringViews(fruits);
@@ -2750,8 +2743,7 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
          return fruitViews[row / 10'000];
        })});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Keep integer literals as INTEGER so an IN over an INTEGER column (c1) stays
   // a subfield filter rather than getting a column cast that blocks skipping.
@@ -2763,7 +2755,7 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
                           .tableScan(rowVector->rowType(), {filter})
                           .planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2794,7 +2786,6 @@ TEST_F(TableScanTest, statsBasedSkippingConstants) {
 // Test stats-based skipping for the IS NULL filter.
 TEST_F(TableScanTest, statsBasedSkippingNulls) {
   auto rowType = ROW({{"c0", BIGINT()}, {"c1", INTEGER()}});
-  auto filePaths = makeFilePaths(1);
   const vector_size_t size = 31'234;
 
   auto noNulls = makeFlatVector<int64_t>(size, [](auto row) { return row; });
@@ -2804,8 +2795,7 @@ TEST_F(TableScanTest, statsBasedSkippingNulls) {
       [](auto row) { return row >= 11'111; });
   auto rowVector = makeRowVector({noNulls, someNulls});
 
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // c0 IS NULL - whole file should be skipped based on stats
   auto assignments = allRegularColumns(rowType);
@@ -2813,12 +2803,12 @@ TEST_F(TableScanTest, statsBasedSkippingNulls) {
   auto runScan = [&](const std::string& filter) {
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
   const auto plan = PlanBuilder().tableScan(rowType).planNode();
-  const auto task = assertQuery(plan, filePaths, "SELECT * FROM tmp");
+  const auto task = assertQuery(plan, {filePath}, "SELECT * FROM tmp");
 
   auto stats = PlanNodeStats::extract(task->taskStats(), plan->id());
   EXPECT_EQ(31'234, stats.rawInputRows);
@@ -2866,16 +2856,14 @@ TEST_F(TableScanTest, statsBasedSkippingWithoutDecompression) {
 
   auto rowVector = makeRowVector({makeFlatVector(strings)});
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Skip 1st row group.
   auto runScan = [&](const std::string& filter) {
     auto rowType = rowVector->rowType();
     const auto plan = PlanBuilder().tableScan(rowType, {}, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2911,15 +2899,13 @@ TEST_F(TableScanTest, filterBasedSkippingWithoutDecompression) {
 
   auto rowType = rowVector->rowType();
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto runScan = [&](const std::string& remainingFilter) {
     const auto plan =
         PlanBuilder().tableScan(rowType, {}, remainingFilter).planNode();
     const auto task = assertQuery(
-        plan, filePaths, "SELECT * FROM tmp WHERE " + remainingFilter);
+        plan, {filePath}, "SELECT * FROM tmp WHERE " + remainingFilter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -2961,16 +2947,14 @@ TEST_F(TableScanTest, statsBasedSkippingNumerics) {
        makeFlatVector<bool>(
            size, [](auto row) { return row % 11 == 0; }, nullEvery(23))});
 
-  auto filePaths = makeFilePaths(1);
-  writeToFile(filePaths[0]->getPath(), rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   // Skip whole file.
   auto runScan = [&](const std::string& filter) {
     auto rowType = rowVector->rowType();
     const auto plan = PlanBuilder().tableScan(rowType, {filter}).planNode();
     const auto task =
-        assertQuery(plan, filePaths, "SELECT * FROM tmp WHERE " + filter);
+        assertQuery(plan, {filePath}, "SELECT * FROM tmp WHERE " + filter);
     return PlanNodeStats::extract(task->taskStats(), plan->id());
   };
 
@@ -3219,10 +3203,8 @@ TEST_F(TableScanTest, filterPushdown) {
 
 TEST_F(TableScanTest, path) {
   auto rowType = ROW("a", BIGINT());
-  auto filePath = makeFilePaths(1)[0];
   auto vector = makeVectors(1, 1'000, rowType)[0];
-  writeToFile(filePath->getPath(), vector);
-  createDuckDbTable({vector});
+  auto filePath = writeToFileAndDuckDb("tmp", vector);
 
   static const char* kPath = "$path";
 
@@ -3266,10 +3248,8 @@ TEST_F(TableScanTest, path) {
 
 TEST_F(TableScanTest, fileSizeAndModifiedTime) {
   auto rowType = ROW("a", BIGINT());
-  auto filePath = makeFilePaths(1)[0];
   auto vector = makeVectors(1, 10, rowType)[0];
-  writeToFile(filePath->getPath(), vector);
-  createDuckDbTable({vector});
+  auto filePath = writeToFileAndDuckDb("tmp", vector);
 
   static const char* kSize = "$file_size";
   static const char* kModifiedTime = "$file_modified_time";
@@ -3844,8 +3824,7 @@ TEST_F(TableScanTest, integerNotEqualFilter) {
        makeFlatVector<int64_t>(
            size, [](auto row) { return row % 210; }, nullEvery(11))});
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   assertQuery(
       PlanBuilder(pool()).tableScan(rowType, {"c0 != 0::TINYINT"}).planNode(),
@@ -3908,8 +3887,7 @@ TEST_F(TableScanTest, stringNotEqualFilter) {
          return colourViews[row % colourViews.size()];
        })});
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   assertQuery(
       PlanBuilder().tableScan(rowType, {"c0 != 'banana'"}).planNode(),
@@ -4008,8 +3986,7 @@ TEST_F(TableScanTest, stringIsNullFilter) {
 
   auto rows = makeRowVector({"c0", "c1"}, {dict, dict});
   auto tableType = rows->rowType();
-  auto file = writeToFile(rows);
-  createDuckDbTable({rows});
+  auto file = writeToFileAndDuckDb("tmp", rows);
 
   const auto outputType = ROW("c1", VARCHAR());
   auto makePlan = [&](const std::vector<std::string>& filters) {
@@ -4539,8 +4516,7 @@ TEST_F(TableScanTest, decimalDisableAggregationPushdown) {
           size, [](auto row) { return row; }, nullptr, DECIMAL(18, 2)),
   });
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto op = PlanBuilder()
                 .tableScan(rowVector->rowType())
@@ -4729,8 +4705,7 @@ TEST_F(TableScanTest, lazyVectorAccessTwiceWithDifferentRows) {
       makeNullableFlatVector<int64_t>({0, 1, 2, 3}),
   });
 
-  auto filePath = writeToFile(data);
-  createDuckDbTable({data});
+  auto filePath = writeToFileAndDuckDb("tmp", data);
 
   auto plan =
       PlanBuilder()
@@ -6785,8 +6760,7 @@ TEST_F(TableScanTest, prevBatchEmptyAdaptivity) {
        makeFlatVector<StringView>(
            size, [&](auto /*unused*/) { return sampleStringView; })});
 
-  auto filePath = writeToFile(rowVector);
-  createDuckDbTable({rowVector});
+  auto filePath = writeToFileAndDuckDb("tmp", rowVector);
 
   auto plan = PlanBuilder().tableScan(rowType, {"c0 = 50"}).planNode();
   {
@@ -7009,8 +6983,7 @@ TEST_F(TableScanTest, duplicateFieldProject) {
           makeFlatVector<std::string>({"Alice", "John"}),
       });
 
-  auto file = writeToFile(vector);
-  createDuckDbTable({vector});
+  auto file = writeToFileAndDuckDb("tmp", vector);
 
   auto plan = PlanBuilder()
                   .tableScan(vector->rowType())

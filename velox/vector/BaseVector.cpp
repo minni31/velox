@@ -80,7 +80,15 @@ Variant arrayVariantAt(const BaseVector* vector, vector_size_t row) {
 }
 
 Variant mapVariantAt(const BaseVector* vector, vector_size_t row) {
-  auto mapVector = vector->wrappedVector()->as<MapVector>();
+  const auto* wrappedVector = vector->wrappedVector();
+  MapVectorPtr convertedMap;
+  auto* mapVector = wrappedVector->as<MapVector>();
+  if (mapVector == nullptr) {
+    auto* flatMapVector = wrappedVector->as<FlatMapVector>();
+    VELOX_CHECK_NOT_NULL(flatMapVector);
+    convertedMap = flatMapVector->toMapVector();
+    mapVector = convertedMap.get();
+  }
   auto& mapKeys = mapVector->mapKeys();
   auto& mapValues = mapVector->mapValues();
 

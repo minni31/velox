@@ -60,7 +60,7 @@ endforeach()
 add_custom_command(
   OUTPUT ${PROTO_OUTPUT_FILES}
   COMMAND protobuf::protoc ${PROTO_PATH_ARGS} --cpp_out ${PROJECT_BINARY_DIR} ${PROTO_FILES_FULL}
-  DEPENDS protobuf::protoc
+  DEPENDS protobuf::protoc ${PROTO_FILES_FULL}
   COMMENT "Running PROTO compiler"
   VERBATIM
 )
@@ -71,10 +71,18 @@ add_custom_command(
   COMMAND
     protobuf::protoc ${PROTO_PATH_ARGS} --grpc_out=${PROJECT_BINARY_DIR}
     --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin> ${PROTO_FILES_FULL}
-  DEPENDS protobuf::protoc
+  DEPENDS protobuf::protoc ${PROTO_FILES_FULL}
   COMMENT "Running gRPC C++ protocol buffer compiler"
   VERBATIM
 )
+
+velox_add_library(
+  velox_spark_bloom_filter_input_generator
+  BloomFilterInputGenerator.cpp
+  HEADERS
+  BloomFilterInputGenerator.h
+)
+target_link_libraries(velox_spark_bloom_filter_input_generator velox_aggregation_fuzzer_base)
 
 # The Spark query runner writes and reads Parquet files, so it and the tests
 # built on top of it are only available when Parquet support is enabled.
@@ -99,6 +107,7 @@ if(VELOX_ENABLE_PARQUET)
     velox_common_fuzzer_util
     velox_fuzzer_util
     velox_exec_test_lib
+    velox_spark_query_config
     velox_arrow_bridge
     gRPC::grpc++
     gRPC::grpc
@@ -106,15 +115,11 @@ if(VELOX_ENABLE_PARQUET)
     arrow
   )
 
-  add_executable(
-    spark_aggregation_fuzzer_test
-    BloomFilterInputGenerator.cpp
-    SparkAggregationFuzzerTest.cpp
-  )
-  velox_add_test_headers(spark_aggregation_fuzzer_test BloomFilterInputGenerator.h)
+  add_executable(spark_aggregation_fuzzer_test SparkAggregationFuzzerTest.cpp)
 
   target_link_libraries(
     spark_aggregation_fuzzer_test
+    velox_spark_bloom_filter_input_generator
     velox_aggregation_fuzzer
     velox_aggregation_fuzzer_base
     velox_functions_spark_aggregates

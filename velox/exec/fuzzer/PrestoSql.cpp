@@ -342,10 +342,10 @@ std::string toConstantSql(const core::ConstantTypedExpr& constant) {
     // Syntax like BIGINT 'null' for typed null is not supported, so use cast
     // instead.
     sql << fmt::format("cast(null as {})", typeSql);
-  } else if (type->isVarbinary()) {
+  } else if (type->equivalent(*VARBINARY())) {
     sql << fmt::format(
         "X'{}'", folly::hexlify(value.value<TypeKind::VARBINARY>()));
-  } else if (type->isVarchar()) {
+  } else if (type->equivalent(*VARCHAR())) {
     // Escape single quote in string literals used in SQL texts.
     sql << std::quoted(value.value<TypeKind::VARCHAR>(), '\'', '\'');
   } else if (type->isIntervalYearMonth()) {
@@ -355,8 +355,8 @@ std::string toConstantSql(const core::ConstantTypedExpr& constant) {
   } else if (type->isDecimal()) {
     sql << fmt::format(
         "cast('{}' as {})", value.toStringAsVector(type), typeSql);
-  } else if (type->isBigint()) {
-    sql << value.value<int64_t>();
+  } else if (type->equivalent(*BIGINT())) {
+    sql << fmt::format("BIGINT '{}'", value.value<int64_t>());
   } else if (type->isPrimitiveType()) {
     sql << fmt::format("{} '{}'", typeSql, constant.toString());
   } else if (type->isArray()) {
@@ -376,11 +376,19 @@ std::string toConstantSql(const core::ConstantTypedExpr& constant) {
       values.push_back(
           toConstantSql(core::ConstantTypedExpr(type->childAt(1), element)));
     }
-    sql << fmt::format(
-        "cast(MAP(ARRAY[{}], ARRAY[{}]) as {})",
-        folly::join(", ", keys),
-        folly::join(", ", values),
-        typeSql);
+    if (keys.empty()) {
+      sql << fmt::format(
+          "cast(MAP(cast(ARRAY[] as {}), cast(ARRAY[] as {})) as {})",
+          facebook::velox::PrestoTypes::toSql(ARRAY(type->childAt(0))),
+          facebook::velox::PrestoTypes::toSql(ARRAY(type->childAt(1))),
+          typeSql);
+    } else {
+      sql << fmt::format(
+          "cast(MAP(ARRAY[{}], ARRAY[{}]) as {})",
+          folly::join(", ", keys),
+          folly::join(", ", values),
+          typeSql);
+    }
   } else if (type->isRow()) {
     std::vector<std::string> fields;
     const auto& row = value.row();

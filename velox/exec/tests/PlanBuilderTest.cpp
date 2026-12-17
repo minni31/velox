@@ -92,6 +92,31 @@ TEST_F(PlanBuilderTest, complexConstants) {
   }
 }
 
+TEST_F(PlanBuilderTest, sortedAggregationWithComplexConstant) {
+  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 3, 2})});
+  const auto constants =
+      makeNamedRowVector("constant_value", makeFlatVector<int64_t>({100}));
+  const std::string aggregate =
+      "sum(__complex_constant(constant_value) ORDER BY c0)";
+
+  auto plan = PlanBuilder(pool())
+                  .setComplexConstants(constants)
+                  .values({input})
+                  .singleAggregation({}, {aggregate})
+                  .planNode();
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeFlatVector<int64_t>({300})}));
+
+  plan = PlanBuilder(pool())
+             .setComplexConstants(constants)
+             .values({input})
+             .partialAggregation({}, {aggregate})
+             .finalAggregation()
+             .planNode();
+  AssertQueryBuilder(plan).assertResults(
+      makeRowVector({makeFlatVector<int64_t>({300})}));
+}
+
 TEST_F(PlanBuilderTest, invalidScalarFunctionCall) {
   VELOX_ASSERT_THROW(
       PlanBuilder()

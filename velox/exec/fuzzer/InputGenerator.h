@@ -25,17 +25,18 @@ class InputGenerator {
   virtual ~InputGenerator() = default;
 
   /// Generates input columns of the specified types. The aggregation fuzzer
-  /// excludes arguments declared constant. May return an empty list to let the
-  /// fuzzer use randomly-generated inputs.
+  /// passes only non-constant argument types, while the window fuzzer passes
+  /// all argument types. May return an empty list to use random inputs.
   virtual std::vector<VectorPtr> generate(
       const std::vector<TypePtr>& types,
       VectorFuzzer& fuzzer,
       FuzzerGenerator& rng,
       memory::MemoryPool* pool) = 0;
 
-  /// Generates one-row values for arguments declared constant, in argument
-  /// order. Called once per aggregation-fuzzer iteration, before input columns
-  /// are generated. May return an empty list to use random constants.
+  /// Generates one-row values for constant arguments, in their original
+  /// argument order. Called only by the aggregation fuzzer, once per iteration
+  /// before input columns are generated. May return an empty list to use random
+  /// constants.
   virtual std::vector<VectorPtr> generateConstants(
       const std::vector<TypePtr>&,
       VectorFuzzer&,

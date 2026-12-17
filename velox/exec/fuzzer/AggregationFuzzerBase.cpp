@@ -18,6 +18,7 @@
 #include <boost/random/uniform_int_distribution.hpp>
 #include <folly/Conv.h>
 #include <folly/ScopeGuard.h>
+#include <algorithm>
 #include <limits>
 #include "velox/common/base/Fs.h"
 #include "velox/common/base/VeloxException.h"
@@ -386,7 +387,11 @@ std::vector<RowVectorPtr> AggregationFuzzerBase::generateInputData(
 
 RowVectorPtr AggregationFuzzerBase::generateConstantInputs(
     const CallableSignature& signature) {
-  VELOX_CHECK_EQ(signature.constantArgs.size(), signature.args.size());
+  VELOX_CHECK_EQ(
+      signature.constantArgs.size(),
+      signature.args.size(),
+      "Constant argument metadata does not match signature: {}",
+      signature.name);
   std::vector<std::string> names;
   std::vector<TypePtr> types;
   for (auto i = 0; i < signature.args.size(); ++i) {
@@ -408,6 +413,9 @@ RowVectorPtr AggregationFuzzerBase::generateConstantInputs(
   };
   auto options = originalOptions;
   options.vectorSize = 1;
+  options.stringLength = std::min<size_t>(options.stringLength, 256);
+  options.maxConstantContainerSize =
+      std::min<int32_t>(options.maxConstantContainerSize.value_or(16), 16);
   vectorFuzzer_.setOptions(options);
 
   std::vector<VectorPtr> constants;
@@ -420,13 +428,27 @@ RowVectorPtr AggregationFuzzerBase::generateConstantInputs(
       constants.push_back(vectorFuzzer_.fuzzConstant(type, 1));
     }
   }
-  VELOX_CHECK_EQ(constants.size(), types.size());
+  VELOX_CHECK_EQ(
+      constants.size(),
+      types.size(),
+      "Input generator returned the wrong number of constants for aggregate: {}",
+      signature.name);
   for (auto i = 0; i < constants.size(); ++i) {
-    VELOX_CHECK_NOT_NULL(constants[i]);
-    VELOX_CHECK_EQ(constants[i]->size(), 1);
+    VELOX_CHECK_NOT_NULL(
+        constants[i],
+        "Input generator returned a null constant for aggregate {} at argument {}",
+        signature.name,
+        i);
+    VELOX_CHECK_EQ(
+        constants[i]->size(),
+        1,
+        "Constant argument for aggregate {} at position {} must have one row",
+        signature.name,
+        i);
     VELOX_CHECK(
         constants[i]->type()->equivalent(*types[i]),
-        "Unexpected constant argument type: {}, expected: {}",
+        "Input generator returned an unexpected constant type for aggregate {}: {}, expected {}",
+        signature.name,
         constants[i]->type()->toString(),
         types[i]->toString());
   }
@@ -800,9 +822,13 @@ void AggregationFuzzerBase::Stats::print(size_t numIterations) const {
              << printPercentageStat(numSortedInputs, numIterations);
   LOG(ERROR) << "Total iterations verified against reference DB: "
              << printPercentageStat(numVerified, numIterations);
+  LOG(ERROR) << "Total iterations verified through custom verifier: "
+             << printPercentageStat(numCustomVerified, numIterations);
+  LOG(ERROR) << "Total iterations excluded from reference comparison: "
+             << printPercentageStat(
+                    numReferenceVerificationExcluded, numIterations);
   LOG(ERROR)
-      << "Total functions not verified (verification skipped / not supported by reference DB / reference DB failed): "
-      << printPercentageStat(numVerificationSkipped, numIterations) << " / "
+      << "Total iterations not verified (not supported by reference DB / reference DB failed): "
       << printPercentageStat(numReferenceQueryNotSupported, numIterations)
       << " / " << printPercentageStat(numReferenceQueryFailed, numIterations);
   LOG(ERROR) << "Total failed functions: "
@@ -840,7 +866,7 @@ void printStats(const AggregationFuzzerBase::FunctionsStats& stats) {
 
 std::string makeFunctionCall(
     const std::string& name,
-    const std::vector<std::string>& argNames,
+    const std::vector<std::string>& arguments,
     bool sortedInputs,
     bool distinctInputs,
     bool ignoreNulls,
@@ -848,14 +874,14 @@ std::string makeFunctionCall(
   std::ostringstream call;
   call << name << "(";
 
-  const auto args = folly::join(", ", argNames);
+  const auto argumentList = folly::join(", ", arguments);
   if (sortedInputs) {
-    call << args << " ORDER BY "
-         << folly::join(", ", sortingKeys.empty() ? argNames : sortingKeys);
+    VELOX_CHECK(!sortingKeys.empty());
+    call << argumentList << " ORDER BY " << folly::join(", ", sortingKeys);
   } else if (distinctInputs) {
-    call << "distinct " << args;
+    call << "distinct " << argumentList;
   } else {
-    call << args;
+    call << argumentList;
   }
   if (ignoreNulls) {
     call << " IGNORE NULLS";
@@ -876,9 +902,17 @@ std::vector<std::string> makeNames(size_t n) {
 folly::dynamic serialize(
     const AggregationFuzzerBase::PlanWithSplits& planWithSplits,
     const std::string& dirPath,
-    std::unordered_map<std::string, std::string>& filePaths) {
+    std::unordered_map<std::string, std::string>& filePaths,
+    const std::unordered_set<std::string>& skipReferenceFunctions) {
   folly::dynamic obj = folly::dynamic::object();
   obj["plan"] = planWithSplits.plan->serialize();
+  if (!skipReferenceFunctions.empty()) {
+    folly::dynamic serializedFunctions = folly::dynamic::array();
+    for (const auto& function : skipReferenceFunctions) {
+      serializedFunctions.push_back(function);
+    }
+    obj["skipReferenceFunctions"] = std::move(serializedFunctions);
+  }
   if (planWithSplits.splits.empty()) {
     return obj;
   }
@@ -903,7 +937,8 @@ folly::dynamic serialize(
 
 void persistReproInfo(
     const std::vector<AggregationFuzzerBase::PlanWithSplits>& plans,
-    const std::string& basePath) {
+    const std::string& basePath,
+    const std::unordered_set<std::string>& skipReferenceFunctions) {
   if (!common::generateFileDirectory(basePath.c_str())) {
     return;
   }
@@ -927,7 +962,8 @@ void persistReproInfo(
     folly::dynamic array = folly::dynamic::array();
     array.reserve(plans.size());
     for (auto planWithSplits : plans) {
-      array.push_back(serialize(planWithSplits, dirPath, filePaths));
+      array.push_back(serialize(
+          planWithSplits, dirPath, filePaths, skipReferenceFunctions));
     }
     auto planJson = folly::toJson(array);
     saveStringToFile(planJson, planPath.c_str());

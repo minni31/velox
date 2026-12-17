@@ -236,9 +236,15 @@ class Task : public std::enable_shared_from_this<Task> {
 
   /// The persistent state that the fixed-point state operators of this task
   /// read: the state of the fixed point that created this task as one of its
-  /// sub-tasks.  nullptr when none did, or once that loop is destroyed, which
-  /// can happen before this task is.  The operators read it when this task
-  /// creates them, in start() or the first next(), which only that loop calls.
+  /// sub-tasks.  A FixedPointNode resolves the entries its plans read against
+  /// its own declarations only
+  /// (FixedPointNode::resolveAndValidateStateReferences()), so a sub-task never
+  /// reads the state of a loop enclosing that one.  nullptr when none did, or
+  /// once that loop is destroyed, which can happen before this task is.  The
+  /// operators read it in their constructors, which run when this task creates
+  /// them, in start() or the first next(), which only that loop calls.  Their
+  /// initialize() runs when a driver first runs, which can be after this task
+  /// has completed and the loop has ended.
   std::shared_ptr<PersistentState> fixedPointState() const {
     return fixedPointState_.lock();
   }
@@ -1247,12 +1253,16 @@ class Task : public std::enable_shared_from_this<Task> {
   void closeDriversByTask(const std::vector<std::shared_ptr<Driver>>& drivers);
 
   // Returns true if Task is in kRunning state, but all output drivers finished
-  // processing and all output has been consumed. In other words, returns true
-  // if task should transition to kFinished state.
+  // processing, all output has been consumed and its fixed point, if any, has
+  // finished. In other words, returns true if task should transition to
+  // kFinished state.
   //
   // In case of grouped execution, checks that all drivers, not just output
   // drivers finished processing.
   bool checkIfFinishedLocked();
+
+  // Transitions this to kFinished state if checkIfFinishedLocked() holds.
+  void finishIfDone();
 
   // Check if we have no more split groups coming and adjust the total number
   // of drivers if more split groups coming. Returns true if Task is in
