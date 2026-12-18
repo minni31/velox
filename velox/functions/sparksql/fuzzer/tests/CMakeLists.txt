@@ -31,6 +31,7 @@ target_link_libraries(
     velox_exec_test_lib
     velox_dwio_parquet_writer
     velox_parse_utils
+    velox_presto_serializer
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main

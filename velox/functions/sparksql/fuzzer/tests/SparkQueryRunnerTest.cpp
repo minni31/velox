@@ -40,6 +40,7 @@
 #include "velox/functions/sparksql/fuzzer/SparkQueryRunner.h"
 #include "velox/functions/sparksql/registration/Register.h"
 #include "velox/parse/TypeResolver.h"
+#include "velox/serializers/PrestoSerializer.h"
 #include "velox/type/Timestamp.h"
 #include "velox/vector/VectorSaver.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -93,6 +94,8 @@ class SparkQueryRunnerTest : public ::testing::Test,
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
     parquet::registerParquetWriterFactory();
+    // Saved-plan replay can spill using the named Presto serde.
+    serializer::presto::PrestoVectorSerde::tryRegisterNamedVectorSerde();
   }
 
   void SetUp() override {
