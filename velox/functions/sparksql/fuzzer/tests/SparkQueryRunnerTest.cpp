@@ -17,14 +17,21 @@
 #include <cstdlib>
 #include <limits>
 
+#include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
+#include <folly/json.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TempFilePath.h"
+#include "velox/connectors/ConnectorRegistry.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
+#include "velox/exec/fuzzer/AggregationFuzzer.h"
+#include "velox/exec/fuzzer/TransformResultVerifier.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/functions/prestosql/aggregates/RegisterAggregateFunctions.h"
+#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/TimestampWithTimeZoneType.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/aggregates/Register.h"
@@ -32,6 +39,7 @@
 #include "velox/functions/sparksql/registration/Register.h"
 #include "velox/parse/TypeResolver.h"
 #include "velox/type/Timestamp.h"
+#include "velox/vector/VectorSaver.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
 using namespace facebook;
@@ -71,6 +79,48 @@ class SparkQueryRunnerTest : public ::testing::Test,
         queryRunner.execute(fmt::format("SET {}", key)));
   }
 };
+
+TEST_F(SparkQueryRunnerTest, replayCollectList) {
+  velox::functions::prestosql::registerInternalFunctions();
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto buildPlan = [&](const std::string& order) {
+    return exec::test::PlanBuilder(pool())
+        .values({input})
+        .project({"c0 + 1 as v"})
+        .orderBy({order}, false)
+        .singleAggregation({}, {"collect_list(v)"})
+        .planNode();
+  };
+  const auto path = common::testutil::TempFilePath::create();
+  auto plans = folly::dynamic::array(
+      folly::dynamic::object("plan", buildPlan("v ASC")->serialize()),
+      folly::dynamic::object("plan", buildPlan("v DESC")->serialize()));
+  saveStringToFile(folly::toJson(plans), path->getPath().c_str());
+
+  auto aggregatePool = rootPool_->addAggregateChild("replay");
+  auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
+      aggregatePool.get(),
+      "localhost:15002",
+      "test",
+      "replay",
+      std::unordered_map<std::string, std::string>{});
+  exec::test::AggregationFuzzerOptions options;
+  options.customVerificationFunctions.emplace(
+      "collect_list",
+      exec::test::TransformResultVerifier::create(
+          "\"$internal$canonicalize\"({})"));
+  SCOPE_EXIT {
+    connector::ConnectorRegistry::global().erase(exec::test::kHiveConnectorId);
+  };
+  exec::test::aggregateFuzzer(
+      {{"collect_list",
+        exec::getAggregateFunctionSignatures().at("collect_list")}},
+      0,
+      options,
+      {},
+      path->getPath(),
+      std::move(queryRunner));
+}
 
 // This test requires a Spark coordinator running at localhost, so disable it
 // by default.

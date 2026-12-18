@@ -23,6 +23,8 @@ add_test(
 target_link_libraries(
   velox_spark_query_runner_test
   PRIVATE
+    velox_aggregation_fuzzer
+    velox_functions_prestosql
     velox_functions_spark_aggregates
     velox_spark_query_runner
     velox_functions_spark

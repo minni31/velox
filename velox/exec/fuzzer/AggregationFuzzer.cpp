@@ -1014,69 +1014,74 @@ void AggregationFuzzer::verifyAggregation(
   const auto node = dynamic_cast<const core::AggregationNode*>(plan.get());
   VELOX_CHECK_NOT_NULL(node);
 
-  // Get groupingKeys.
-  auto groupingKeys = node->groupingKeys();
-  std::vector<std::string> groupingKeyNames;
-  groupingKeyNames.reserve(groupingKeys.size());
-
-  for (const auto& key : groupingKeys) {
-    groupingKeyNames.push_back(key->name());
-  }
-
-  // Get masks.
-  std::vector<std::string> maskNames;
-  maskNames.reserve(node->aggregates().size());
-
-  for (const auto& aggregate : node->aggregates()) {
-    if (aggregate.mask) {
-      maskNames.push_back(aggregate.mask->name());
-    }
-  }
-
-  // Search for the source node starting from the AggregationNode
-  core::PlanNodePtr source = plan;
-
-  while (!dynamic_cast<const core::ValuesNode*>(source.get())) {
-    // The AggregationNode and any of it's preceding nodes can only have a
-    // single source. This will fail if a node with multiple sources is found
-    // (which would require updating the logic to handle), or if no ValuesNode
-    // is found.
-    VELOX_CHECK_EQ(source->sources().size(), 1);
-    source = source->sources()[0];
-  }
-
-  // Get inputs.
-  std::vector<RowVectorPtr> input;
-
-  auto valueNode = dynamic_cast<const core::ValuesNode*>(source.get());
-  VELOX_CHECK_NOT_NULL(valueNode);
-  auto values = valueNode->values();
-  input.insert(input.end(), values.begin(), values.end());
-
   auto resultOrError = execute(plan);
   if (resultOrError.exceptionPtr) {
     ++stats_.numFailed;
   }
 
-  // Get aggregations and determine if order dependent.
-  const int32_t numAggregates = node->aggregates().size();
-
-  std::vector<std::string> aggregateStrings;
-  aggregateStrings.reserve(numAggregates);
-
   bool customVerification = false;
   std::vector<std::shared_ptr<ResultVerifier>> customVerifiers;
-  customVerifiers.reserve(numAggregates);
-  for (auto aggregate : node->aggregates()) {
-    aggregateStrings.push_back(aggregate.call->toString());
-
-    const auto& name = aggregate.call->name();
-    auto it = customVerificationFunctions_.find(name);
+  customVerifiers.reserve(node->aggregates().size());
+  for (const auto& aggregate : node->aggregates()) {
+    auto it = customVerificationFunctions_.find(aggregate.call->name());
     if (it != customVerificationFunctions_.end()) {
       customVerification = true;
       customVerifiers.push_back(it->second);
     } else {
       customVerifiers.push_back(nullptr);
+    }
+  }
+
+  std::vector<RowVectorPtr> verifierInput;
+  std::vector<core::ExprPtr> verifierProjections;
+  std::vector<std::string> groupingKeyNames;
+  std::vector<std::shared_ptr<ResultVerifier>> initializedVerifiers;
+  SCOPE_EXIT {
+    for (const auto& verifier : initializedVerifiers) {
+      verifier->reset();
+    }
+  };
+  if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
+      std::any_of(
+          customVerifiers.begin(),
+          customVerifiers.end(),
+          [](const auto& verifier) { return verifier != nullptr; })) {
+    const auto& source = node->sources().front();
+    if (const auto* values =
+            dynamic_cast<const core::ValuesNode*>(source.get());
+        values != nullptr && !values->values().empty()) {
+      verifierInput = values->values();
+    } else {
+      // Reuse persisted typed projections without parsing them back into SQL.
+      verifierInput = {AssertQueryBuilder(source)
+                           .configs(queryConfigs_)
+                           .copyResults(pool_.get())};
+    }
+    for (const auto& name : source->outputType()->names()) {
+      verifierProjections.push_back(
+          std::make_shared<core::FieldAccessExpr>(name, std::nullopt));
+    }
+    for (const auto& key : node->groupingKeys()) {
+      groupingKeyNames.push_back(key->name());
+    }
+    for (size_t i = 0; i < customVerifiers.size(); ++i) {
+      const auto& verifier = customVerifiers[i];
+      if (verifier == nullptr) {
+        continue;
+      }
+      VELOX_CHECK(
+          std::find(
+              initializedVerifiers.begin(),
+              initializedVerifiers.end(),
+              verifier) == initializedVerifiers.end(),
+          "A repro plan cannot reuse a custom verifier for multiple aggregations");
+      initializedVerifiers.push_back(verifier);
+      verifier->initialize(
+          verifierInput,
+          verifierProjections,
+          groupingKeyNames,
+          node->aggregates()[i],
+          node->aggregateNames()[i]);
     }
   }
 
@@ -1103,12 +1108,7 @@ void AggregationFuzzer::verifyAggregation(
 
   // Test all plans.
   testPlans(plans, customVerification, customVerifiers, resultOrError);
-  if (!FLAGS_enable_oom_injection && resultOrError.result != nullptr &&
-      customVerification &&
-      std::any_of(
-          customVerifiers.begin(),
-          customVerifiers.end(),
-          [](const auto& verifier) { return verifier != nullptr; })) {
+  if (!initializedVerifiers.empty()) {
     ++stats_.numCustomVerified;
   }
 }
@@ -1215,6 +1215,11 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
 
             compare(
                 resultOrError, customVerification, {customVerifier}, expected);
+            if (!FLAGS_enable_oom_injection && customVerifier != nullptr &&
+                customVerifier->supportsCompare()) {
+              ++stats_.numVerified;
+              LOG(INFO) << "Verified results against reference DB";
+            }
           }
         }
       }

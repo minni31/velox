@@ -289,6 +289,13 @@ TEST_F(ConstantTypedExprTest, toVariant) {
   auto flatMap = FlatMapVector::fromMapVector(*map);
   auto constant = BaseVector::wrapInConstant(1, 1, flatMap);
   EXPECT_EQ(makeConstantExpr(constant)->toVariant(), map->variantAt(1));
+
+  auto sparseMap = makeMapVector<int64_t, int64_t>(
+      {{{1, 10}}, {{2, std::nullopt}}, {{3, 30}}});
+  auto sparseFlatMap = FlatMapVector::fromMapVector(*sparseMap);
+  auto sparseConstant = BaseVector::wrapInConstant(1, 1, sparseFlatMap);
+  EXPECT_EQ(
+      makeConstantExpr(sparseConstant)->toVariant(), sparseMap->variantAt(1));
 }
 
 TEST_F(ConstantTypedExprTest, hashScalarTypes) {

@@ -49,6 +49,8 @@ DECLARE_bool(persist_and_run_once);
 
 DECLARE_bool(log_signature_stats);
 
+DECLARE_bool(enable_oom_injection);
+
 namespace facebook::velox::exec::test {
 
 using facebook::velox::fuzzer::CallableSignature;

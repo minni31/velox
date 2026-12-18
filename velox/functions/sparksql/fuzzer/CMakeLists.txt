@@ -76,13 +76,13 @@ add_custom_command(
   VERBATIM
 )
 
-velox_add_library(
+add_library(velox_spark_bloom_filter_input_generator BloomFilterInputGenerator.cpp)
+velox_add_test_headers(velox_spark_bloom_filter_input_generator BloomFilterInputGenerator.h)
+target_link_libraries(
   velox_spark_bloom_filter_input_generator
-  BloomFilterInputGenerator.cpp
-  HEADERS
-  BloomFilterInputGenerator.h
+  velox_fuzzer_generator_verifier
+  velox_vector_fuzzer
 )
-target_link_libraries(velox_spark_bloom_filter_input_generator velox_aggregation_fuzzer_base)
 
 # The Spark query runner writes and reads Parquet files, so it and the tests
 # built on top of it are only available when Parquet support is enabled.

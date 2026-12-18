@@ -370,10 +370,19 @@ cudf::size_type constantRowsBoundValue(const core::TypedExprPtr& value) {
       "ROWS frame offset must be INTEGER or BIGINT type, got {}",
       constExpr->type()->toString());
 
-  const auto constant = constExpr->toVariant();
-  const int64_t offset = constExpr->type()->isInteger()
-      ? constant.value<int32_t>()
-      : constant.value<int64_t>();
+  int64_t offset;
+  if (constExpr->hasValueVector()) {
+    auto vec = constExpr->valueVector();
+    if (vec->type()->kind() == TypeKind::INTEGER) {
+      offset = vec->as<SimpleVector<int32_t>>()->valueAt(0);
+    } else {
+      offset = vec->as<SimpleVector<int64_t>>()->valueAt(0);
+    }
+  } else if (constExpr->type()->kind() == TypeKind::INTEGER) {
+    offset = constExpr->value().value<int32_t>();
+  } else {
+    offset = constExpr->value().value<int64_t>();
+  }
 
   VELOX_USER_CHECK_GE(
       offset, 0, "ROWS frame offset must not be negative: {}", offset);
@@ -438,11 +447,17 @@ int64_t constantIntegerOrBigintValue(const core::ConstantTypedExpr& constExpr) {
       constExpr.type()->isInteger() || constExpr.type()->isBigint(),
       "Constant must be INTEGER or BIGINT type, got {}",
       constExpr.type()->toString());
-  const auto constant = constExpr.toVariant();
-  if (constExpr.type()->kind() == TypeKind::INTEGER) {
-    return constant.value<int32_t>();
+  if (constExpr.hasValueVector()) {
+    auto vec = constExpr.valueVector();
+    if (vec->type()->kind() == TypeKind::INTEGER) {
+      return vec->as<SimpleVector<int32_t>>()->valueAt(0);
+    }
+    return vec->as<SimpleVector<int64_t>>()->valueAt(0);
   }
-  return constant.value<int64_t>();
+  if (constExpr.type()->kind() == TypeKind::INTEGER) {
+    return constExpr.value().value<int32_t>();
+  }
+  return constExpr.value().value<int64_t>();
 }
 
 std::unique_ptr<cudf::rolling_aggregation> makeRollingAggregation(
@@ -782,28 +797,45 @@ bool CudfWindow::canRunOnGPU(
       }
     }
 
-    const auto validateRowsBound = [&](core::WindowNode::BoundType type,
-                                       const core::TypedExprPtr& value,
-                                       bool isStartBound) {
+    const auto isNonNegativeConstantBound =
+        [](core::WindowNode::BoundType type,
+           const core::TypedExprPtr& value) -> std::optional<int64_t> {
       if (type != core::WindowNode::BoundType::kPreceding &&
           type != core::WindowNode::BoundType::kFollowing) {
-        return true;
+        return std::nullopt;
+      }
+      if (!value) {
+        return std::nullopt;
       }
       auto constExpr =
           std::dynamic_pointer_cast<const core::ConstantTypedExpr>(value);
       if (!constExpr) {
+        return std::nullopt;
+      }
+      if (constExpr->hasValueVector()) {
+        auto vec = constExpr->valueVector();
+        if (vec->type()->kind() == TypeKind::INTEGER) {
+          return vec->as<SimpleVector<int32_t>>()->valueAt(0);
+        }
+        return vec->as<SimpleVector<int64_t>>()->valueAt(0);
+      }
+      if (constExpr->type()->kind() == TypeKind::INTEGER) {
+        return constExpr->value().value<int32_t>();
+      }
+      return constExpr->value().value<int64_t>();
+    };
+    const auto validateRowsBound = [&](core::WindowNode::BoundType type,
+                                       const core::TypedExprPtr& value,
+                                       bool isStartBound) {
+      const auto constant = isNonNegativeConstantBound(type, value);
+      if (!constant.has_value()) {
         return true;
       }
 
-      const auto constant = constExpr->toVariant();
-      const int64_t offset = constExpr->type()->kind() == TypeKind::INTEGER
-          ? constant.value<int32_t>()
-          : constant.value<int64_t>();
-
-      if (offset < 0) {
+      if (*constant < 0) {
         if (reason) {
           *reason = fmt::format(
-              "Window frame {} offset must not be negative", offset);
+              "Window frame {} offset must not be negative", *constant);
         }
         return false;
       }
@@ -813,11 +845,11 @@ bool CudfWindow::canRunOnGPU(
           (isStartBound && type == core::WindowNode::BoundType::kPreceding ? 1
                                                                            : 0);
 
-      if (offset > maxOffset) {
+      if (*constant > maxOffset) {
         if (reason) {
           *reason = fmt::format(
               "Window frame offset {} exceeds cuDF limit {}",
-              offset,
+              *constant,
               maxOffset);
         }
         return false;
