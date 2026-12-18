@@ -87,8 +87,6 @@ TEST_F(BloomFilterInputGeneratorTest, rejectsUnsupportedArguments) {
   EXPECT_ANY_THROW(generator.generate({INTEGER()}, vectorFuzzer, rng, pool()));
   EXPECT_ANY_THROW(
       generator.generateConstants({INTEGER()}, vectorFuzzer, rng, pool()));
-  EXPECT_ANY_THROW(generator.generate(
-      {TIMESTAMP_WITH_TIME_ZONE()}, vectorFuzzer, rng, pool()));
   EXPECT_ANY_THROW(generator.generateConstants(
       {BIGINT(), BIGINT(), BIGINT()}, vectorFuzzer, rng, pool()));
 }

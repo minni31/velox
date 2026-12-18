@@ -113,10 +113,15 @@ class AggregationFuzzer : public AggregationFuzzerBase {
   bool compareEquivalentPlanResults(
       const std::vector<PlanWithSplits>& plans,
       bool customVerification,
-      const std::vector<RowVectorPtr>& input,
       const std::shared_ptr<ResultVerifier>& customVerifier,
       int32_t maxDrivers = 2,
       bool testWithSpilling = true);
+
+  void verifyReferenceResult(
+      const core::PlanNodePtr& plan,
+      const velox::fuzzer::ResultOrError& actual,
+      bool customVerification,
+      const std::vector<std::shared_ptr<ResultVerifier>>& customVerifiers);
 
   // Return 'true' if query plans failed.
   bool verifyDistinctAggregation(
@@ -884,7 +889,7 @@ bool AggregationFuzzer::verifyAggregation(
   }
 
   return compareEquivalentPlanResults(
-      plans, customVerification, input, customVerifier);
+      plans, customVerification, customVerifier);
 }
 
 bool AggregationFuzzer::verifySortedAggregation(
@@ -996,10 +1001,10 @@ bool AggregationFuzzer::verifySortedAggregation(
     // 4) the custom verifier supports compare.
     // keep the custom verifier enabled.
     return compareEquivalentPlanResults(
-        plans, customVerification, input, customVerifier, 1);
+        plans, customVerification, customVerifier, 1);
   } else {
     // If custom verification is not enabled, then compare the results directly.
-    return compareEquivalentPlanResults(plans, false, input, nullptr, 1);
+    return compareEquivalentPlanResults(plans, false, nullptr, 1);
   }
 }
 
@@ -1085,26 +1090,8 @@ void AggregationFuzzer::verifyAggregation(
     }
   }
 
-  std::optional<MaterializedRowMultiset> expectedResult;
-  if (resultOrError.result != nullptr) {
-    if (isReferenceVerificationSkipped(plan)) {
-      ++stats_.numReferenceVerificationExcluded;
-    } else if (!customVerification) {
-      auto referenceResult =
-          computeReferenceResults(plan, referenceQueryRunner_.get());
-      stats_.updateReferenceQueryStats(referenceResult.second);
-      expectedResult = referenceResult.first;
-    }
-  }
-
-  if (expectedResult && resultOrError.result) {
-    ++stats_.numVerified;
-    VELOX_CHECK(
-        assertEqualResults(
-            expectedResult.value(), plan->outputType(), {resultOrError.result}),
-        "Velox and reference DB results don't match");
-    LOG(INFO) << "Verified results against reference DB";
-  }
+  verifyReferenceResult(
+      plan, resultOrError, customVerification, customVerifiers);
 
   // Test all plans.
   testPlans(plans, customVerification, customVerifiers, resultOrError);
@@ -1157,10 +1144,72 @@ bool AggregationFuzzer::isReferenceVerificationSkipped(
   return false;
 }
 
+void AggregationFuzzer::verifyReferenceResult(
+    const core::PlanNodePtr& plan,
+    const velox::fuzzer::ResultOrError& actual,
+    bool customVerification,
+    const std::vector<std::shared_ptr<ResultVerifier>>& customVerifiers) {
+  if (actual.result == nullptr) {
+    return;
+  }
+  if (isReferenceVerificationSkipped(plan)) {
+    ++stats_.numReferenceVerificationExcluded;
+    return;
+  }
+  if (!customVerification) {
+    auto [expected, errorCode] =
+        computeReferenceResults(plan, referenceQueryRunner_.get());
+    stats_.updateReferenceQueryStats(errorCode);
+    if (expected) {
+      VELOX_CHECK(
+          assertEqualResults(*expected, plan->outputType(), {actual.result}),
+          "Velox and reference DB results don't match, plan: {}",
+          plan->toString(true, true));
+      ++stats_.numVerified;
+      LOG(INFO) << "Verified results against reference DB";
+    }
+    return;
+  }
+  if (!referenceQueryRunner_->supportsVeloxVectorResults() ||
+      !isSupportedType(plan->outputType())) {
+    return;
+  }
+
+  // The runner materializes the Values inputs before applying projections.
+  const auto* unsupportedInput = core::PlanNode::findFirstNode(
+      plan.get(), [this](const core::PlanNode* node) {
+        return dynamic_cast<const core::ValuesNode*>(node) != nullptr &&
+            !isSupportedType(node->outputType());
+      });
+  if (unsupportedInput != nullptr) {
+    return;
+  }
+
+  auto [referenceResult, errorCode] =
+      computeReferenceResultsAsVector(plan, referenceQueryRunner_.get());
+  stats_.updateReferenceQueryStats(errorCode);
+  if (!referenceResult || referenceResult->empty()) {
+    return;
+  }
+
+  velox::fuzzer::ResultOrError expected;
+  expected.result = fuzzer::mergeRowVectors(*referenceResult, pool_.get());
+  compare(actual, customVerification, customVerifiers, expected);
+  if (!FLAGS_enable_oom_injection &&
+      std::any_of(
+          customVerifiers.begin(),
+          customVerifiers.end(),
+          [](const auto& verifier) {
+            return verifier != nullptr && verifier->supportsCompare();
+          })) {
+    ++stats_.numVerified;
+    LOG(INFO) << "Verified results against reference DB";
+  }
+}
+
 bool AggregationFuzzer::compareEquivalentPlanResults(
     const std::vector<PlanWithSplits>& plans,
     bool customVerification,
-    const std::vector<RowVectorPtr>& input,
     const std::shared_ptr<ResultVerifier>& customVerifier,
     int32_t maxDrivers,
     bool testWithSpilling) {
@@ -1171,64 +1220,14 @@ bool AggregationFuzzer::compareEquivalentPlanResults(
       ++stats_.numFailed;
     }
 
-    // If Velox successfully executes a plan, we attempt to verify
-    // the plan against the reference DB as follows:
-    // 1) If deterministic function (i.e. customVerification is false)
-    //    then try and have the reference DB execute the plan and assert
-    //    results are equal.
-    // 2) If Non deterministic function, and if the reference query runner
-    //    supports Velox vectors then we have the reference DB execute the plan
-    //    and use ResultVerifier::compare api (if supported ) to validate the
-    //    results.
-
-    if (resultOrError.result != nullptr) {
-      if (isReferenceVerificationSkipped(firstPlan)) {
-        ++stats_.numReferenceVerificationExcluded;
-      } else if (!customVerification) {
-        auto referenceResult =
-            computeReferenceResults(firstPlan, referenceQueryRunner_.get());
-        stats_.updateReferenceQueryStats(referenceResult.second);
-        auto expectedResult = referenceResult.first;
-
-        if (expectedResult) {
-          ++stats_.numVerified;
-          VELOX_CHECK(
-              assertEqualResults(
-                  expectedResult.value(),
-                  firstPlan->outputType(),
-                  {resultOrError.result}),
-              "Velox and reference DB results don't match, plan: {}",
-              firstPlan->toString(true, true));
-          LOG(INFO) << "Verified results against reference DB";
-        }
-      } else if (referenceQueryRunner_->supportsVeloxVectorResults()) {
-        if (isSupportedType(firstPlan->outputType()) &&
-            isSupportedType(input.front()->type())) {
-          auto referenceResult = computeReferenceResultsAsVector(
-              firstPlan, referenceQueryRunner_.get());
-          stats_.updateReferenceQueryStats(referenceResult.second);
-
-          if (referenceResult.first && !referenceResult.first.value().empty()) {
-            velox::fuzzer::ResultOrError expected;
-            expected.result = fuzzer::mergeRowVectors(
-                referenceResult.first.value(), pool_.get());
-
-            compare(
-                resultOrError, customVerification, {customVerifier}, expected);
-            if (!FLAGS_enable_oom_injection && customVerifier != nullptr &&
-                customVerifier->supportsCompare()) {
-              ++stats_.numVerified;
-              LOG(INFO) << "Verified results against reference DB";
-            }
-          }
-        }
-      }
-    }
-
+    const std::vector<std::shared_ptr<ResultVerifier>> customVerifiers{
+        customVerifier};
+    verifyReferenceResult(
+        firstPlan, resultOrError, customVerification, customVerifiers);
     testPlans(
         plans,
         customVerification,
-        {customVerifier},
+        customVerifiers,
         resultOrError,
         maxDrivers,
         testWithSpilling);
@@ -1346,7 +1345,7 @@ bool AggregationFuzzer::verifyDistinctAggregation(
   // Distinct aggregation must run single-threaded or data must be partitioned
   // on group-by keys among threads.
   return compareEquivalentPlanResults(
-      plans, customVerification, input, customVerifier, 1, false);
+      plans, customVerification, customVerifier, 1, false);
 }
 
 } // namespace

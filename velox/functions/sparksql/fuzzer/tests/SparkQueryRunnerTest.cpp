@@ -20,6 +20,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/init/Init.h>
 #include <folly/json.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -27,6 +28,7 @@
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/dwio/parquet/RegisterParquetWriter.h"
 #include "velox/exec/fuzzer/AggregationFuzzer.h"
+#include "velox/exec/fuzzer/ReferenceQueryRunner.h"
 #include "velox/exec/fuzzer/TransformResultVerifier.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -48,6 +50,42 @@ using namespace facebook::velox::test;
 
 namespace facebook::velox::functions::sparksql::test {
 namespace {
+
+// Supplies a Spark-style vector result without a Spark server.
+class ReplayReferenceQueryRunner final
+    : public exec::test::ReferenceQueryRunner {
+ public:
+  ReplayReferenceQueryRunner(memory::MemoryPool* pool, RowVectorPtr result)
+      : ReferenceQueryRunner(pool), result_{std::move(result)} {}
+
+  RunnerType runnerType() const override {
+    return RunnerType::kSparkQueryRunner;
+  }
+
+  const std::unordered_map<std::string, exec::test::DataSpec>&
+  aggregationFunctionDataSpecs() const override {
+    static const std::unordered_map<std::string, exec::test::DataSpec> kSpecs;
+    return kSpecs;
+  }
+
+  std::optional<std::string> toSql(const core::PlanNodePtr&) override {
+    VELOX_UNSUPPORTED();
+  }
+
+  bool supportsVeloxVectorResults() const override {
+    return true;
+  }
+
+  std::pair<
+      std::optional<std::vector<RowVectorPtr>>,
+      exec::test::ReferenceQueryErrorCode>
+  executeAndReturnVector(const core::PlanNodePtr&) override {
+    return {std::vector<RowVectorPtr>{result_}, exec::test::kSuccess};
+  }
+
+ private:
+  const RowVectorPtr result_;
+};
 
 class SparkQueryRunnerTest : public ::testing::Test,
                              public velox::test::VectorTestBase {
@@ -88,7 +126,7 @@ TEST_F(SparkQueryRunnerTest, replayCollectList) {
         .values({input})
         .project({"c0 + 1 as v"})
         .orderBy({order}, false)
-        .singleAggregation({}, {"collect_list(v)"})
+        .singleAggregation({}, {"collect_list(v) AS items"})
         .planNode();
   };
   const auto path = common::testutil::TempFilePath::create();
@@ -98,28 +136,34 @@ TEST_F(SparkQueryRunnerTest, replayCollectList) {
   saveStringToFile(folly::toJson(plans), path->getPath().c_str());
 
   auto aggregatePool = rootPool_->addAggregateChild("replay");
-  auto queryRunner = std::make_unique<fuzzer::SparkQueryRunner>(
-      aggregatePool.get(),
-      "localhost:15002",
-      "test",
-      "replay",
-      std::unordered_map<std::string, std::string>{});
   exec::test::AggregationFuzzerOptions options;
   options.customVerificationFunctions.emplace(
       "collect_list",
       exec::test::TransformResultVerifier::create(
           "\"$internal$canonicalize\"({})"));
-  SCOPE_EXIT {
-    connector::ConnectorRegistry::global().erase(exec::test::kHiveConnectorId);
+  auto replay = [&](const std::vector<int64_t>& referenceItems) {
+    SCOPE_EXIT {
+      connector::ConnectorRegistry::global().erase(
+          exec::test::kHiveConnectorId);
+    };
+    exec::test::aggregateFuzzer(
+        {{"collect_list",
+          exec::getAggregateFunctionSignatures().at("collect_list")}},
+        0,
+        options,
+        {},
+        path->getPath(),
+        std::make_unique<ReplayReferenceQueryRunner>(
+            aggregatePool.get(),
+            makeRowVector(
+                {"items"}, {makeArrayVector<int64_t>({referenceItems})})));
   };
-  exec::test::aggregateFuzzer(
-      {{"collect_list",
-        exec::getAggregateFunctionSignatures().at("collect_list")}},
-      0,
-      options,
-      {},
-      path->getPath(),
-      std::move(queryRunner));
+  replay({4, 2, 3});
+  EXPECT_NONFATAL_FAILURE(
+      VELOX_ASSERT_THROW(
+          replay({4, 2, 5}),
+          "Logically equivalent plans produced different results"),
+      "1 extra rows, 1 missing rows");
 }
 
 // This test requires a Spark coordinator running at localhost, so disable it
