@@ -383,6 +383,14 @@ class PlanBuilder {
       return *this;
     }
 
+    /// @param requiredSubfieldsComplete Forwarded into the HiveTableHandle. See
+    /// FileTableHandle::requiredSubfieldsComplete().
+    TableScanBuilder& requiredSubfieldsComplete(
+        bool requiredSubfieldsComplete) {
+      requiredSubfieldsComplete_ = requiredSubfieldsComplete;
+      return *this;
+    }
+
     /// Stop the TableScanBuilder.
     PlanBuilder& endTableScan() {
       planBuilder_.planNode_ = build(planBuilder_.nextPlanNodeId());
@@ -451,6 +459,7 @@ class PlanBuilder {
     RowTypePtr dataColumns_;
     std::vector<std::string> indexColumns_;
     std::vector<int32_t> dataColumnFieldIds_;
+    bool requiredSubfieldsComplete_{false};
     std::vector<connector::hive::HiveColumnHandlePtr> filterColumnHandles_;
     std::unordered_map<std::string, std::string> columnAliases_;
     connector::ConnectorTableHandlePtr tableHandle_;
