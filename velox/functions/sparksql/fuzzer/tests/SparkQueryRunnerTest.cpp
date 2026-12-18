@@ -124,7 +124,7 @@ TEST_F(SparkQueryRunnerTest, replayCollectList) {
   auto buildPlan = [&](const std::string& order) {
     return exec::test::PlanBuilder(pool())
         .values({input})
-        .project({"c0 + 1 as v"})
+        .project({"add(c0, 1) as v"})
         .orderBy({order}, false)
         .singleAggregation({}, {"collect_list(v) AS items"})
         .planNode();
