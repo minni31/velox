@@ -1241,14 +1241,18 @@ TEST_F(FromJsonTest, conversionErrorsPreserveSiblingFields) {
     auto input = makeFlatVector<std::string>(
         {R"({"a":"2500000000-01-01","b":42})",
          R"({"a":"1970-01-01","b":7})",
-         R"({"a":"-2147483648-01-01","b":9})"});
+         R"({"a":"-2147483648-01-01","b":9})",
+         R"({"a":"2500000000","b":10})",
+         R"({"a":"-2147483648","b":11})"});
+    // The bare INT32_MIN fits as a legacy Julian day count, not as a year.
     testFromJson(
         input,
         makeRowVector(
             {"a", "b"},
             {makeNullableFlatVector<int32_t>(
-                 {std::nullopt, 0, std::nullopt}, DATE()),
-             makeFlatVector<int32_t>({42, 7, 9})}));
+                 {std::nullopt, 0, std::nullopt, std::nullopt, -2'147'439'564},
+                 DATE()),
+             makeFlatVector<int32_t>({42, 7, 9, 10, 11})}));
   }
 }
 
