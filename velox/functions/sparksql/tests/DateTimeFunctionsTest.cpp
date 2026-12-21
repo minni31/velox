@@ -347,6 +347,9 @@ TEST_F(DateTimeFunctionsTest, unixTimestampCustomFormat) {
   VELOX_ASSERT_USER_THROW(
       unixTimestamp("2020 Mon", "yyyy EEE"),
       "Datetime pattern letter is not supported for parsing: E");
+  VELOX_ASSERT_USER_THROW(
+      unixTimestamp("2020{", "yyyy{"),
+      "Datetime pattern contains reserved character: {");
 
   setQueryTimeZone("America/Chicago");
   // Verify the gap time 2024-03-10 02:01:58 is correctly handled.
@@ -1098,7 +1101,11 @@ TEST_F(DateTimeFunctionsTest, getTimestamp) {
       "Datetime pattern letter is not supported: A");
   VELOX_ASSERT_THROW(
       getTimestamp("2023-07-13 21:34", "yyyy-MM-dd HH:II"),
-      "Specifier I is not supported");
+      "Unrecognized datetime pattern letter: I");
+  VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020#", "yyyy#"),
+      "Datetime pattern contains reserved character: #");
+  EXPECT_EQ(getTimestamp(std::nullopt, "yyyy#"), std::nullopt);
   VELOX_ASSERT_USER_THROW(
       getTimestamp("2020", "YYYY"),
       "Week-based datetime pattern letter is not supported: Y");
@@ -1385,7 +1392,11 @@ TEST_F(DateTimeFunctionsTest, fromUnixtime) {
   VELOX_ASSERT_THROW(
       fromUnixTime(0, "FF/MM/dd"), "Specifier F is not supported");
   VELOX_ASSERT_THROW(
-      fromUnixTime(0, "yyyy-MM-dd HH:II"), "Specifier I is not supported");
+      fromUnixTime(0, "yyyy-MM-dd HH:II"),
+      "Unrecognized datetime pattern letter: I");
+  VELOX_ASSERT_USER_THROW(
+      fromUnixTime(0, "yyyy]"),
+      "Datetime pattern contains ']' without previous '['");
   VELOX_ASSERT_USER_THROW(
       fromUnixTime(0, "YYYY"),
       "Week-based datetime pattern letter is not supported: Y");
@@ -2553,10 +2564,16 @@ TEST_F(DateTimeFunctionsTest, dateFormat) {
   VELOX_ASSERT_USER_THROW(
       dateFormat(parseTimestamp("2020-01-01"), "MMMMM"),
       "Too many letters in datetime pattern: MMMMM");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("1900-01-01"), "C"),
+      "Unrecognized datetime pattern letter: C");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-01"), "yyyy}"),
+      "Datetime pattern contains reserved character: }");
 
   // Check Simple tests.
   EXPECT_EQ("AD", dateFormat(parseTimestamp("1970-01-01"), "G"));
-  EXPECT_EQ("19", dateFormat(parseTimestamp("1900-01-01"), "C"));
+  EXPECT_EQ("2020#", dateFormat(parseTimestamp("2020-01-01"), "yyyy'#'"));
   EXPECT_EQ("Wed", dateFormat(parseTimestamp("2020-01-01"), "EEE"));
   EXPECT_EQ("1", dateFormat(parseTimestamp("2022-01-01"), "D"));
   EXPECT_EQ("1", dateFormat(parseTimestamp("2022-01-01"), "d"));

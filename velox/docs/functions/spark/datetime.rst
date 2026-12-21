@@ -701,10 +701,14 @@ quotes is not checked. Outside quotes, these are rejected:
 * The letters ``E``, ``F``, ``q`` and ``Q`` when parsing, that is, in :spark:func:`get_timestamp`,
   :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`.
 * Five or more consecutive ``G``, ``M``, ``L``, ``E``, ``Q`` or ``q``, or seven or more ``y``.
+* Letters that Spark does not recognize, such as ``C``.
+* The reserved characters ``#``, ``{`` and ``}``.
+* A ``]`` that does not close an optional section opened by ``[``.
 
 A NULL input returns NULL without checking the pattern. ::
 
         SELECT get_timestamp('2020', 'YYYY'); -- throws exception (for Joda date formatter)
         SELECT get_timestamp('2020 Wed', 'yyyy EEE'); -- throws exception (for Joda date formatter)
+        SELECT date_format('2020-01-01', 'yyyy#'); -- throws exception (for Joda date formatter)
         SELECT date_format('2020-01-01', 'EEE'); -- 'Wed'
         SELECT get_timestamp('Y2020', "'Y'yyyy"); -- timestamp `2020-01-01`

@@ -36,13 +36,41 @@ constexpr std::array<std::string_view, 7> kTooManyLetters{
     "yyyyyyy",
 };
 
+// Letters that java.time.format.DateTimeFormatter recognizes.
+constexpr std::string_view kRecognizedLetters{
+    "GuyDMLdQqYwWEecFahKkHmsSAnNVvzOXxZpBg"};
+constexpr std::string_view kReservedCharacters{"#{}"};
+
 bool contains(std::string_view letters, char letter) {
   return letters.find(letter) != std::string_view::npos;
 }
 
-// Checks one section of the pattern that is outside single quotes. The
-// categories are checked in the same order as in Spark.
-void validateUnquoted(std::string_view text, bool isParsing) {
+bool isAsciiLetter(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Calls 'func' with each section of 'pattern' that is outside single quotes.
+// Each single quote toggles between unquoted and quoted text, so an escaped
+// quote ('') is an empty quoted section. Text after an unclosed quote is
+// quoted.
+template <typename TFunc>
+void forEachUnquotedSection(std::string_view pattern, TFunc&& func) {
+  bool quoted{false};
+  size_t sectionStart{0};
+  for (size_t i = 0; i <= pattern.size(); ++i) {
+    if (i == pattern.size() || pattern[i] == '\'') {
+      if (!quoted) {
+        func(pattern.substr(sectionStart, i - sectionStart));
+      }
+      quoted = !quoted;
+      sectionStart = i + 1;
+    }
+  }
+}
+
+// Applies Spark's own letter checks to one unquoted section. The categories are
+// checked in the same order as in Spark.
+void validateLetters(std::string_view text, bool isParsing) {
   for (const auto letter : text) {
     if (contains(kWeekBasedLetters, letter)) {
       VELOX_USER_FAIL(
@@ -65,23 +93,40 @@ void validateUnquoted(std::string_view text, bool isParsing) {
   }
 }
 
+// Applies the checks of java.time.format.DateTimeFormatterBuilder, which Spark
+// uses to build the formatter, to one unquoted section. 'optionalDepth' is the
+// number of optional sections ('[') open before 'text'.
+void validateFormatterSyntax(std::string_view text, int32_t& optionalDepth) {
+  for (const auto c : text) {
+    if (isAsciiLetter(c) && !contains(kRecognizedLetters, c)) {
+      VELOX_USER_FAIL("Unrecognized datetime pattern letter: {}", c);
+    }
+    if (contains(kReservedCharacters, c)) {
+      VELOX_USER_FAIL("Datetime pattern contains reserved character: {}", c);
+    }
+    if (c == '[') {
+      ++optionalDepth;
+    } else if (c == ']') {
+      if (optionalDepth == 0) {
+        VELOX_USER_FAIL("Datetime pattern contains ']' without previous '['");
+      }
+      --optionalDepth;
+    }
+  }
+}
+
 } // namespace
 
 void validateDateTimePattern(std::string_view pattern, bool isParsing) {
-  // Each single quote toggles between unquoted and quoted text, so an escaped
-  // quote ('') is an empty quoted section.
-  bool quoted{false};
-  size_t sectionStart{0};
-  for (size_t i = 0; i <= pattern.size(); ++i) {
-    if (i == pattern.size() || pattern[i] == '\'') {
-      if (!quoted) {
-        validateUnquoted(
-            pattern.substr(sectionStart, i - sectionStart), isParsing);
-      }
-      quoted = !quoted;
-      sectionStart = i + 1;
-    }
-  }
+  forEachUnquotedSection(pattern, [&](std::string_view text) {
+    validateLetters(text, isParsing);
+  });
+  // Spark applies its letter checks before it builds the java.time formatter,
+  // which then rejects the pattern if the syntax is invalid.
+  int32_t optionalDepth{0};
+  forEachUnquotedSection(pattern, [&](std::string_view text) {
+    validateFormatterSyntax(text, optionalDepth);
+  });
 }
 
 } // namespace facebook::velox::functions::sparksql
