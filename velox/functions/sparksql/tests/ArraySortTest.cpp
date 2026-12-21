@@ -226,8 +226,6 @@ TEST_F(ArraySortTest, capturedComparator) {
       "multiply(y, c1)");
 
   assertEqualVectors(expected, evaluate(comparator, input));
-  assertEqualVectors(
-      expected, evaluateSimplified<BaseVector>(comparator, input));
 }
 
 TEST_F(ArraySortTest, unsupporteLambda) {

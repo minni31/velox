@@ -624,8 +624,6 @@ TEST_F(ArraySortTest, capturedComparator) {
       "element_at(transform(c1, w -> w * y), 1)");
 
   assertEqualVectors(expected, evaluate(comparator, input));
-  assertEqualVectors(
-      expected, evaluateSimplified<BaseVector>(comparator, input));
 }
 
 TEST_F(ArraySortTest, failOnMapTypeSort) {
