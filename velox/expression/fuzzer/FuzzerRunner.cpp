@@ -82,6 +82,12 @@ DEFINE_bool(
     "expressions which ignore offsets/sizes and read the raw elements buffer "
     "are caught.");
 
+DEFINE_bool(
+    velox_fuzzer_unicode_strings,
+    false,
+    "Generate strings containing ASCII and multibyte UTF-8 characters "
+    "instead of ASCII-only strings.");
+
 DEFINE_int32(
     max_expression_trees_per_step,
     1,
@@ -178,6 +184,10 @@ VectorFuzzer::Options getVectorFuzzerOptions() {
   opts.vectorSize = FLAGS_batch_size;
   opts.stringVariableLength = true;
   opts.stringLength = 100;
+  if (FLAGS_velox_fuzzer_unicode_strings) {
+    opts.charEncodings = {
+        ASCII, UNICODE_CASE_SENSITIVE, EXTENDED_UNICODE, MATHEMATICAL_SYMBOLS};
+  }
   opts.nullRatio = FLAGS_null_ratio;
   opts.useRandomNullPattern = true;
   opts.fuzzNonContiguousElements = FLAGS_velox_fuzzer_non_contiguous_elements;
