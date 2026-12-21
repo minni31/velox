@@ -53,6 +53,9 @@ class SizeFunction final : public exec::VectorFunction {
       exec::EvalCtx& context,
       VectorPtr& result) const override {
     VELOX_CHECK_EQ(args.size(), 2);
+    if (!rows.hasSelections()) {
+      return;
+    }
     const auto& input = args[0];
 
     context.ensureWritable(rows, outputType, result);
@@ -63,91 +66,75 @@ class SizeFunction final : public exec::VectorFunction {
     if (input->encoding() == VectorEncoding::Simple::ARRAY ||
         input->encoding() == VectorEncoding::Simple::MAP) {
       const auto* rawSizes = input->asUnchecked<ArrayVectorBase>()->rawSizes();
-      const auto* rawNulls = input->rawNulls();
-      if (rawNulls != nullptr && !legacySizeOfNull_) {
-        // Copy the bytes without interpreting sizes that may be unset for
-        // null rows.
+      // Copy bytes without interpreting sizes that may be unset for null rows.
+      if (rows.isAllSelected()) {
+        std::memcpy(rawResult, rawSizes, rows.end() * sizeof(*rawResult));
+      } else {
         rows.applyToSelected([&](vector_size_t row) {
           std::memcpy(rawResult + row, rawSizes + row, sizeof(*rawResult));
         });
-        result->addNulls(rawNulls, rows);
-        return;
       }
-      applySizes(
-          rows,
-          rawNulls,
-          [rawSizes](vector_size_t row) { return rawSizes[row]; },
-          rawResult,
-          *result);
+      applyNullPolicy(rows, input->rawNulls(), rawResult, *result);
       return;
     }
 
     exec::LocalDecodedVector decoded(context, *input, rows);
-    const auto* base = decoded->base();
-    const auto* collection = base->as<ArrayVectorBase>();
-    const auto* rawSizes = collection ? collection->rawSizes() : nullptr;
-    const auto* flatMap = base->as<FlatMapVector>();
-    // Typed null constants need not have a collection base.
-    if (collection == nullptr &&
-        !(decoded->isConstantMapping() && decoded->isNullAt(0))) {
-      VELOX_CHECK_NOT_NULL(
-          flatMap,
-          "Unsupported base vector encoding for Spark size: {}",
-          base->encoding());
-    }
     const auto* rawNulls = decoded->nulls(&rows);
-    if (flatMap != nullptr) {
-      exec::LocalSelectivityVector nonNullRowsHolder(context);
-      const SelectivityVector* nonNullRows = &rows;
-      if (rawNulls != nullptr) {
-        nonNullRowsHolder.get(rows);
-        nonNullRowsHolder->deselectNulls(rawNulls, rows.begin(), rows.end());
-        nonNullRows = nonNullRowsHolder.get();
-      }
-      countFlatMapSizes(*flatMap, *nonNullRows, *decoded, rawResult);
-      if (rawNulls == nullptr) {
-        return;
+    exec::LocalSelectivityVector nonNullRowsHolder(context);
+    const SelectivityVector* nonNullRows = &rows;
+    if (rawNulls != nullptr) {
+      // Null rows may not have valid dictionary indices or a collection base.
+      nonNullRowsHolder.get(rows);
+      nonNullRowsHolder->deselectNulls(rawNulls, rows.begin(), rows.end());
+      nonNullRows = nonNullRowsHolder.get();
+    }
+    if (nonNullRows->hasSelections()) {
+      const auto* base = decoded->base();
+      if (const auto* collection = base->as<ArrayVectorBase>()) {
+        const auto* rawSizes = collection->rawSizes();
+        nonNullRows->applyToSelected([&](vector_size_t row) {
+          rawResult[row] = rawSizes[decoded->index(row)];
+        });
+      } else {
+        const auto* flatMap = base->as<FlatMapVector>();
+        VELOX_CHECK_NOT_NULL(
+            flatMap,
+            "Unsupported base vector encoding for Spark size: {}",
+            base->encoding());
+        countFlatMapSizes(*flatMap, *nonNullRows, *decoded, rawResult);
       }
     }
-    applySizes(
-        rows,
-        rawNulls,
-        [&](vector_size_t row) {
-          return rawSizes ? rawSizes[decoded->index(row)] : rawResult[row];
-        },
-        rawResult,
-        *result);
+    applyNullPolicy(rows, rawNulls, rawResult, *result);
   }
 
  private:
-  // Preserves unselected rows while applying the configured null policy.
-  template <typename TSizeAt>
-  void applySizes(
+  // Applies the configured null policy without changing unselected rows.
+  void applyNullPolicy(
       const SelectivityVector& rows,
       const uint64_t* rawNulls,
-      const TSizeAt& sizeAt,
       int32_t* rawResult,
       BaseVector& result) const {
     if (rawNulls == nullptr) {
-      rows.applyToSelected(
-          [&](vector_size_t row) { rawResult[row] = sizeAt(row); });
       return;
     }
-
-    if (legacySizeOfNull_) {
-      rows.applyToSelected([&](vector_size_t row) {
-        rawResult[row] = bits::isBitNull(rawNulls, row) ? -1 : sizeAt(row);
+    if (!legacySizeOfNull_) {
+      result.addNulls(rawNulls, rows);
+      return;
+    }
+    if (rows.isAllSelected()) {
+      bits::forEachUnsetBit(rawNulls, rows.begin(), rows.end(), [&](auto row) {
+        rawResult[row] = -1;
       });
       return;
     }
-
-    // Wrapped null rows may not have a valid index into their base vector.
-    rows.applyToSelected([&](vector_size_t row) {
-      if (!bits::isBitNull(rawNulls, row)) {
-        rawResult[row] = sizeAt(row);
-      }
-    });
-    result.addNulls(rawNulls, rows);
+    const auto* selected = rows.allBits();
+    bits::forEachWord(
+        rows.begin(), rows.end(), [&](int32_t word, uint64_t mask) {
+          const auto selectedNulls = selected[word] & ~rawNulls[word] & mask;
+          bits::forEachSetBit(&selectedNulls, 0, 64, [&](int32_t bit) {
+            rawResult[word * 64 + bit] = -1;
+          });
+        });
   }
 
   // If true, returns -1 for null input. Otherwise, returns null.
