@@ -782,4 +782,41 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
   return inputExpressions;
 }
 
+std::vector<core::TypedExprPtr> PadArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& state) {
+  VELOX_CHECK_GE(signature.args.size(), 2);
+  VELOX_CHECK_LE(signature.args.size(), 3);
+  VELOX_CHECK_EQ(signature.args[1]->kind(), TypeKind::INTEGER);
+  populateInputTypesAndNames(signature, state);
+
+  // Draw the upper bound of the length from the powers of ten up to 10,000. A
+  // single uniform range would rarely produce lengths shorter than the input
+  // strings, which take the truncation path.
+  const auto maxLength =
+      static_cast<int32_t>(std::pow(10, rand<int32_t>(rng, 0, 4)));
+
+  const auto firstColumn = state.inputRowNames_.size() - signature.args.size();
+  std::vector<core::TypedExprPtr> inputExpressions;
+  for (size_t i = 0; i < signature.args.size(); ++i) {
+    if (i == 1) {
+      state.customInputGenerators_.emplace_back(
+          std::make_shared<RangeConstrainedGenerator<int32_t>>(
+              rand<uint32_t>(rng),
+              signature.args[i],
+              options.nullRatio,
+              -10,
+              maxLength));
+    } else {
+      state.customInputGenerators_.emplace_back(nullptr);
+    }
+    inputExpressions.emplace_back(
+        std::make_shared<core::FieldAccessTypedExpr>(
+            signature.args[i], state.inputRowNames_[firstColumn + i]));
+  }
+  return inputExpressions;
+}
+
 } // namespace facebook::velox::fuzzer
