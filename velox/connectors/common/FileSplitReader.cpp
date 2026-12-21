@@ -697,6 +697,8 @@ void FileSplitReader::configureReaderOptions(
       fileConfig->nimbleDirectBufferedInputEnabled(sessionProperties));
   readerOptions.setNimbleLazyFileStats(
       fileConfig->nimbleLazyFileStats(sessionProperties));
+  readerOptions.setZeroCopyIOBufReads(
+      fileConfig->zeroCopyIOBufReads(sessionProperties));
   readerOptions.setCacheMetadata(
       fileConfig->cacheMetadata(sessionProperties) && fileSplit->cacheable);
   readerOptions.setPinMetadata(fileConfig->pinMetadata(sessionProperties));
@@ -807,6 +809,8 @@ void FileSplitReader::configureRowReaderOptions(
         fileConfig->nimbleDictionaryAwareReads(sessionProperties));
     rowReaderOptions.setNimbleScanFastPath(
         fileConfig->nimbleScanFastPath(sessionProperties));
+    rowReaderOptions.setNimbleIndexLookupEncodingView(
+        fileConfig->nimbleIndexLookupEncodingView(sessionProperties));
   }
 }
 

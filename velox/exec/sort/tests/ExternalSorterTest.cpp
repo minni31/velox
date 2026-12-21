@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/sort/SortBuffer.h"
+#include "velox/exec/sort/ExternalSorter.h"
 #include <folly/system/HardwareConcurrency.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -24,6 +24,7 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -37,8 +38,8 @@ using namespace facebook::velox::memory;
 namespace facebook::velox::functions::test {
 using namespace facebook::velox::common::testutil;
 
-class SortBufferTest : public OperatorTestBase,
-                       public testing::WithParamInterface<bool> {
+class ExternalSorterTest : public OperatorTestBase,
+                           public testing::WithParamInterface<bool> {
  protected:
   void SetUp() override {
     OperatorTestBase::SetUp();
@@ -109,14 +110,14 @@ class SortBufferTest : public OperatorTestBase,
       std::make_shared<folly::CPUThreadPoolExecutor>(
           folly::available_concurrency())};
   const std::shared_ptr<memory::MemoryPool> fuzzerPool_ =
-      memory::memoryManager()->addLeafPool("SortBufferTest");
+      memory::memoryManager()->addLeafPool("ExternalSorterTest");
 
   tsan_atomic<bool> nonReclaimableSection_{false};
   folly::Random::DefaultGenerator rng_;
   ConcurrentRuntimeStatWriter statWriter_;
 };
 
-TEST_P(SortBufferTest, singleKey) {
+TEST_P(ExternalSorterTest, singleKey) {
   const RowVectorPtr data = makeRowVector(
       {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 8, 10, 12, 15}),
        makeFlatVector<int32_t>(
@@ -169,7 +170,7 @@ TEST_P(SortBufferTest, singleKey) {
   sortColumnIndices_ = {1};
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         testData.sortCompareFlags,
@@ -177,9 +178,9 @@ TEST_P(SortBufferTest, singleKey) {
         &nonReclaimableSection_,
         prefixSortConfig_);
 
-    sortBuffer->addInput(data);
-    sortBuffer->noMoreInput();
-    auto output = sortBuffer->getOutput(10000);
+    sorter->addInput(data);
+    sorter->noMoreInput();
+    auto output = sorter->getOutput(10000);
     ASSERT_EQ(output->size(), 10);
     int resultIndex = 0;
     for (int expectedValue : testData.expectedResult) {
@@ -190,23 +191,23 @@ TEST_P(SortBufferTest, singleKey) {
     const auto stats = statWriter_.runtimeStats();
     if (GetParam()) {
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
           sortColumnIndices_.size());
     } else {
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
     statWriter_.clear();
   }
 }
 
-TEST_P(SortBufferTest, multipleKeys) {
-  auto sortBuffer = std::make_unique<SortBuffer>(
+TEST_P(ExternalSorterTest, multipleKeys) {
+  auto sorter = std::make_unique<ExternalSorter>(
       inputType_,
       sortColumnIndices_,
       sortCompareFlags_,
@@ -236,9 +237,9 @@ TEST_P(SortBufferTest, multipleKeys) {
             "sort",
             "sorted"})});
 
-  sortBuffer->addInput(data);
-  sortBuffer->noMoreInput();
-  auto output = sortBuffer->getOutput(10000);
+  sorter->addInput(data);
+  sorter->noMoreInput();
+  auto output = sorter->getOutput(10000);
   ASSERT_EQ(output->size(), 10);
   ASSERT_EQ(output->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 15);
   ASSERT_EQ(output->childAt(1)->asFlatVector<int32_t>()->valueAt(1), 9);
@@ -253,20 +254,20 @@ TEST_P(SortBufferTest, multipleKeys) {
   const auto stats = statWriter_.runtimeStats();
   if (GetParam()) {
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
         sortColumnIndices_.size());
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
         sortColumnIndices_.size());
     ASSERT_EQ(
-        stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+        stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
         sortColumnIndices_.size());
   } else {
-    ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+    ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
   }
 }
 
-TEST_P(SortBufferTest, presortedInput) {
+TEST_P(ExternalSorterTest, presortedInput) {
   // The rows take more than 256KB, so RowContainer stores them in both small
   // and huge page allocations. Input order must hold across both.
   constexpr vector_size_t kNumRows{10'000};
@@ -338,7 +339,7 @@ TEST_P(SortBufferTest, presortedInput) {
          testData.secondAscending,
          false,
          CompareFlags::NullHandlingMode::kNullAsValue}};
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         compareFlags,
@@ -348,7 +349,7 @@ TEST_P(SortBufferTest, presortedInput) {
     // c0 is the input position.
     for (vector_size_t offset = 0; offset < kNumRows; offset += kBatchSize) {
       const vector_size_t numRows = std::min(kBatchSize, kNumRows - offset);
-      sortBuffer->addInput(makeRowVector({
+      sorter->addInput(makeRowVector({
           makeFlatVector<int64_t>(
               numRows, [&](auto row) { return offset + row; }),
           makeFlatVector<int32_t>(
@@ -363,13 +364,13 @@ TEST_P(SortBufferTest, presortedInput) {
               numRows, [](auto row) { return std::to_string(row); }),
       }));
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
 
     std::vector<int64_t> positions;
     // The sort keys, negated where descending, so that they are in ascending
     // order when the rows are sorted.
     std::vector<std::pair<double, int32_t>> keys;
-    while (auto output = sortBuffer->getOutput(300)) {
+    while (auto output = sorter->getOutput(300)) {
       for (vector_size_t row = 0; row < output->size(); ++row) {
         positions.push_back(
             output->childAt(0)->asFlatVector<int64_t>()->valueAt(row));
@@ -389,19 +390,20 @@ TEST_P(SortBufferTest, presortedInput) {
       // Rows that tie stay in input order, since the sort is skipped.
       ASSERT_EQ(positions, inputPositions);
       ASSERT_EQ(
-          stats.at(std::string(SortBuffer::kNumPresortedRows)).sum, kNumRows);
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+          stats.at(std::string(ExternalSorter::kNumPresortedRows)).sum,
+          kNumRows);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else {
       ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end()));
       std::sort(positions.begin(), positions.end());
       ASSERT_EQ(positions, inputPositions);
-      ASSERT_EQ(stats.count(std::string(SortBuffer::kNumPresortedRows)), 0);
+      ASSERT_EQ(stats.count(std::string(ExternalSorter::kNumPresortedRows)), 0);
     }
     statWriter_.clear();
   }
 }
 
-TEST_P(SortBufferTest, randomData) {
+TEST_P(ExternalSorterTest, randomData) {
   struct {
     std::vector<column_index_t> sortColumnIndices;
     std::vector<CompareFlags> sortCompareFlags;
@@ -430,7 +432,7 @@ TEST_P(SortBufferTest, randomData) {
 
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         testData.sortColumnIndices,
         testData.sortCompareFlags,
@@ -443,13 +445,13 @@ TEST_P(SortBufferTest, randomData) {
     for (size_t inputRows : {1000, 1000, 1000}) {
       VectorFuzzer fuzzer({.vectorSize = inputRows}, fuzzerPool_.get());
       RowVectorPtr input = fuzzer.fuzzRow(inputType_);
-      sortBuffer->addInput(input);
+      sorter->addInput(input);
       inputVectors.push_back(input);
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
 
     std::vector<RowVectorPtr> outputs;
-    while (auto output = sortBuffer->getOutput(1'000)) {
+    while (auto output = sorter->getOutput(1'000)) {
       outputs.push_back(output);
     }
 
@@ -476,7 +478,7 @@ TEST_P(SortBufferTest, randomData) {
   }
 }
 
-TEST_P(SortBufferTest, batchOutput) {
+TEST_P(ExternalSorterTest, batchOutput) {
   struct {
     bool triggerSpill;
     std::vector<size_t> numInputRows;
@@ -527,7 +529,7 @@ TEST_P(SortBufferTest, batchOutput) {
         0,
         prefixSortConfig_);
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -536,25 +538,25 @@ TEST_P(SortBufferTest, batchOutput) {
         prefixSortConfig_,
         testData.triggerSpill ? &spillConfig : nullptr,
         &spillStats);
-    ASSERT_EQ(sortBuffer->canSpill(), testData.triggerSpill);
+    ASSERT_EQ(sorter->canSpill(), testData.triggerSpill);
     std::vector<RowVectorPtr> inputVectors;
     inputVectors.reserve(testData.numInputRows.size());
     uint64_t totalNumInput = 0;
     for (size_t inputRows : testData.numInputRows) {
       VectorFuzzer fuzzer({.vectorSize = inputRows}, fuzzerPool_.get());
       RowVectorPtr input = fuzzer.fuzzRow(inputType_);
-      sortBuffer->addInput(input);
+      sorter->addInput(input);
       inputVectors.push_back(input);
       totalNumInput += inputRows;
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     int expectedOutputBufferIndex = 0;
-    RowVectorPtr output = sortBuffer->getOutput(testData.maxOutputRows);
+    RowVectorPtr output = sorter->getOutput(testData.maxOutputRows);
     while (output != nullptr) {
       ASSERT_EQ(
           output->size(),
           testData.expectedOutputRowCount[expectedOutputBufferIndex++]);
-      output = sortBuffer->getOutput(testData.maxOutputRows);
+      output = sorter->getOutput(testData.maxOutputRows);
     }
 
     if (!testData.triggerSpill) {
@@ -589,9 +591,9 @@ const std::vector<CompareFlags> kReleaseTestSortCompareFlags{
     {true, true, false, CompareFlags::NullHandlingMode::kNullAsValue}};
 } // namespace
 
-TEST_P(SortBufferTest, releaseAfterOutput) {
+TEST_P(ExternalSorterTest, releaseAfterOutput) {
   exec::SpillStats spillStats;
-  auto sortBuffer = std::make_unique<SortBuffer>(
+  auto sorter = std::make_unique<ExternalSorter>(
       releaseTestInputType(),
       kReleaseTestSortColumnIndices,
       kReleaseTestSortCompareFlags,
@@ -603,14 +605,14 @@ TEST_P(SortBufferTest, releaseAfterOutput) {
 
   VectorFuzzer fuzzer({.vectorSize = 1'024}, fuzzerPool_.get());
   for (int i = 0; i < 64; ++i) {
-    sortBuffer->addInput(fuzzer.fuzzRow(releaseTestInputType()));
+    sorter->addInput(fuzzer.fuzzRow(releaseTestInputType()));
   }
-  sortBuffer->noMoreInput();
+  sorter->noMoreInput();
 
   const uint64_t usedBytesAfterInput = pool_->usedBytes();
   ASSERT_GT(usedBytesAfterInput, 0);
 
-  while (sortBuffer->getOutput(1'024) != nullptr) {
+  while (sorter->getOutput(1'024) != nullptr) {
   }
 
   // A driver only closes its operators once the last one finishes, so in a
@@ -620,9 +622,9 @@ TEST_P(SortBufferTest, releaseAfterOutput) {
   ASSERT_LT(pool_->usedBytes(), usedBytesAfterInput / 10);
 }
 
-TEST_P(SortBufferTest, releaseAfterOutputKeepsOutputReadable) {
+TEST_P(ExternalSorterTest, releaseAfterOutputKeepsOutputReadable) {
   exec::SpillStats spillStats;
-  auto sortBuffer = std::make_unique<SortBuffer>(
+  auto sorter = std::make_unique<ExternalSorter>(
       releaseTestInputType(),
       kReleaseTestSortColumnIndices,
       kReleaseTestSortCompareFlags,
@@ -635,15 +637,15 @@ TEST_P(SortBufferTest, releaseAfterOutputKeepsOutputReadable) {
   VectorFuzzer fuzzer({.vectorSize = 256}, fuzzerPool_.get());
   constexpr int32_t kNumInputVectors = 4;
   for (int i = 0; i < kNumInputVectors; ++i) {
-    sortBuffer->addInput(fuzzer.fuzzRow(releaseTestInputType()));
+    sorter->addInput(fuzzer.fuzzRow(releaseTestInputType()));
   }
-  sortBuffer->noMoreInput();
+  sorter->noMoreInput();
 
   // A streaming window keeps the batches it was fed by reference long after the
   // sort has handed out its last row, so releasing the rows must not invalidate
   // anything reachable from the output.
   std::vector<RowVectorPtr> outputs;
-  while (auto output = sortBuffer->getOutput(128)) {
+  while (auto output = sorter->getOutput(128)) {
     outputs.push_back(std::move(output));
   }
 
@@ -660,7 +662,7 @@ TEST_P(SortBufferTest, releaseAfterOutputKeepsOutputReadable) {
   ASSERT_EQ(numOutputRows, kNumInputVectors * 256);
 }
 
-TEST_P(SortBufferTest, spill) {
+TEST_P(ExternalSorterTest, spill) {
   struct {
     bool spillEnabled;
     bool memoryReservationFailure;
@@ -711,7 +713,7 @@ TEST_P(SortBufferTest, spill) {
         0,
         prefixSortConfig_);
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -731,15 +733,15 @@ TEST_P(SortBufferTest, spill) {
     TestScopedSpillInjection scopedSpillInjection(
         testData.triggerSpill ? 100 : 0);
     for (int i = 0; i < 3; ++i) {
-      sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+      sorter->addInput(fuzzer.fuzzRow(inputType_));
       totalNumInput += 1024;
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
 
     if (!testData.spillTriggered) {
       ASSERT_TRUE(spillStats.empty());
       if (!testData.spillEnabled) {
-        VELOX_ASSERT_THROW(sortBuffer->spill(), "spill config is null");
+        VELOX_ASSERT_THROW(sorter->spill(), "spill config is null");
       }
     } else {
       ASSERT_FALSE(spillStats.empty());
@@ -747,11 +749,11 @@ TEST_P(SortBufferTest, spill) {
       ASSERT_LE(spillStats.spilledRows, totalNumInput);
       ASSERT_GT(spillStats.spilledBytes, 0);
       ASSERT_EQ(spillStats.spilledPartitions, 1);
-      // SortBuffer shall not respect maxFileSize. Total files should be num
+      // ExternalSorter shall not respect maxFileSize. Total files should be num
       // addInput() calls minus one which is the first one that has nothing to
       // spill.
       ASSERT_EQ(spillStats.spilledFiles, 3);
-      sortBuffer.reset();
+      sorter.reset();
       ASSERT_EQ(memory::spillMemoryPool()->stats().usedBytes, 0);
       if (memory::spillMemoryPool()->trackUsage()) {
         ASSERT_GT(memory::spillMemoryPool()->stats().peakBytes, 0);
@@ -762,16 +764,16 @@ TEST_P(SortBufferTest, spill) {
     const auto stats = statWriter_.runtimeStats();
     if (GetParam()) {
       ASSERT_GE(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).sum,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).sum,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).max,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).max,
           sortColumnIndices_.size());
       ASSERT_EQ(
-          stats.at(std::string(PrefixSort::kNumPrefixSortKeys)).min,
+          stats.at(std::string(RowSorter::kNumPrefixSortKeys)).min,
           sortColumnIndices_.size());
     } else {
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
     statWriter_.clear();
   }
@@ -779,7 +781,7 @@ TEST_P(SortBufferTest, spill) {
 
 // Spills after some sorted rows have been returned, so that the other rows come
 // from the spilled run.
-TEST_P(SortBufferTest, spillAfterPartialOutput) {
+TEST_P(ExternalSorterTest, spillAfterPartialOutput) {
   constexpr vector_size_t kBatchRows{1'000};
   constexpr int kNumInputs{3};
   VectorFuzzer fuzzer({.vectorSize = kBatchRows}, fuzzerPool_.get());
@@ -793,7 +795,7 @@ TEST_P(SortBufferTest, spillAfterPartialOutput) {
   // after the first batch.
   auto sort = [&](const common::SpillConfig* spillConfig,
                   exec::SpillStats* spillStats) {
-    SortBuffer sortBuffer(
+    ExternalSorter sorter(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -803,14 +805,14 @@ TEST_P(SortBufferTest, spillAfterPartialOutput) {
         spillConfig,
         spillStats);
     for (const auto& input : inputs) {
-      sortBuffer.addInput(input);
+      sorter.addInput(input);
     }
-    sortBuffer.noMoreInput();
+    sorter.noMoreInput();
     std::vector<RowVectorPtr> outputs;
-    while (auto output = sortBuffer.getOutput(kBatchRows)) {
+    while (auto output = sorter.getOutput(kBatchRows)) {
       outputs.push_back(output);
       if (spillConfig != nullptr && outputs.size() == 1) {
-        sortBuffer.spill();
+        sorter.spill();
       }
     }
     return outputs;
@@ -832,7 +834,7 @@ TEST_P(SortBufferTest, spillAfterPartialOutput) {
   }
 }
 
-TEST_P(SortBufferTest, spillPrefixSortScratchCap) {
+TEST_P(ExternalSorterTest, spillPrefixSortScratchCap) {
   if (!GetParam()) {
     GTEST_SKIP() << "Applies only when spill prefix-sort is enabled.";
   }
@@ -845,7 +847,7 @@ TEST_P(SortBufferTest, spillPrefixSortScratchCap) {
     auto spillConfig = getSpillConfig(spillDirectory->getPath(), true);
     spillConfig.prefixSortMaxBytes = scratchCapBytes;
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -860,29 +862,29 @@ TEST_P(SortBufferTest, spillPrefixSortScratchCap) {
     constexpr int kNumInputs{10};
     for (int i{0}; i < kNumInputs; ++i) {
       inputs.push_back(fuzzer.fuzzRow(inputType_));
-      sortBuffer->addInput(inputs.back());
+      sorter->addInput(inputs.back());
     }
-    sortBuffer->spill();
-    sortBuffer->noMoreInput();
+    sorter->spill();
+    sorter->noMoreInput();
 
     const auto stats = statWriter_.runtimeStats();
     if (scratchCapBytes == 0) {
       // Zero disables the byte cap, spilling all 10,240 rows in a single run.
       ASSERT_EQ(spillStats.spillRuns, 1);
-      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_GT(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else if (scratchCapBytes == 64) {
       // Cap is smaller than 'minNumRows', so Spiller avoids splitting into tiny
       // runs and falls back cleanly to timsort in a single run.
       ASSERT_EQ(spillStats.spillRuns, 1);
-      ASSERT_EQ(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_EQ(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     } else {
       // Cap fits >= 'minNumRows' and splits into multiple bounded PrefixSort
       // runs without falling back to timsort.
       ASSERT_GT(spillStats.spillRuns, 1);
-      ASSERT_GT(stats.count(std::string(PrefixSort::kNumPrefixSortKeys)), 0);
+      ASSERT_GT(stats.count(std::string(RowSorter::kNumPrefixSortKeys)), 0);
     }
 
-    RowVectorPtr output = sortBuffer->getOutput(kNumInputs * 1'024);
+    RowVectorPtr output = sorter->getOutput(kNumInputs * 1'024);
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->size(), kNumInputs * 1'024);
     for (vector_size_t row{1}; row < output->size(); ++row) {
@@ -902,16 +904,16 @@ TEST_P(SortBufferTest, spillPrefixSortScratchCap) {
 }
 
 // Regression test for an addInput OOM. Enabling 'useListRowIndex' on
-// SortBuffer's RowContainer (Velox #15698) makes RowContainer::newRow() push
-// each row pointer into a pool-backed 'rowPointers_' vector as input is
+// ExternalSorter's RowContainer (Velox #15698) makes RowContainer::newRow()
+// push each row pointer into a pool-backed 'rowPointers_' vector as input is
 // accumulated. That vector grows by doubling reallocation, is not spillable,
 // and can OOM addInput on a large/skewed sort -- the sort cannot spill its way
-// out. SortBuffer never uses listRowsFast (noMoreInput() uses the scanning
+// out. ExternalSorter never uses listRowsFast (noMoreInput() uses the scanning
 // listRows()), so the index must stay disabled. Guard the invariant directly:
 // no row-pointer index is built while accumulating input.
-TEST_P(SortBufferTest, noRowPointerIndexDuringInput) {
+TEST_P(ExternalSorterTest, noRowPointerIndexDuringInput) {
   exec::SpillStats spillStats;
-  auto sortBuffer = std::make_unique<SortBuffer>(
+  auto sorter = std::make_unique<ExternalSorter>(
       inputType_,
       sortColumnIndices_,
       sortCompareFlags_,
@@ -924,20 +926,20 @@ TEST_P(SortBufferTest, noRowPointerIndexDuringInput) {
   VectorFuzzer fuzzer({.vectorSize = 1024}, fuzzerPool_.get());
   constexpr int kNumInputs = 10;
   for (int i = 0; i < kNumInputs; ++i) {
-    sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+    sorter->addInput(fuzzer.fuzzRow(inputType_));
   }
 
   // Rows accumulated, but the non-spillable row-pointer index must be empty:
   // populating it here is what regresses addInput into an unspillable OOM.
-  EXPECT_EQ(sortBuffer->testingData()->numRows(), kNumInputs * 1024);
-  EXPECT_TRUE(sortBuffer->testingData()->testingRowPointers().empty());
+  EXPECT_EQ(sorter->testingData()->numRows(), kNumInputs * 1024);
+  EXPECT_TRUE(sorter->testingData()->testingRowPointers().empty());
 }
 
-DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringInput) {
+DEBUG_ONLY_TEST_P(ExternalSorterTest, spillDuringInput) {
   auto spillDirectory = TempDirectoryPath::create();
   const auto spillConfig = getSpillConfig(spillDirectory->getPath());
   exec::SpillStats spillStats;
-  auto sortBuffer = std::make_unique<SortBuffer>(
+  auto sorter = std::make_unique<ExternalSorter>(
       inputType_,
       sortColumnIndices_,
       sortCompareFlags_,
@@ -951,14 +953,14 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringInput) {
   const int numSpilledInputs = 10 / 2;
   std::atomic_int processedInputs{0};
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::exec::SortBuffer::addInput",
-      std::function<void(SortBuffer*)>(([&](SortBuffer* sortBuffer) {
+      "facebook::velox::exec::ExternalSorter::addInput",
+      std::function<void(ExternalSorter*)>(([&](ExternalSorter* sorter) {
         if (processedInputs++ != numSpilledInputs) {
           return;
         }
-        ASSERT_GT(sortBuffer->pool()->usedBytes(), 0);
-        sortBuffer->spill();
-        ASSERT_EQ(sortBuffer->pool()->usedBytes(), 0);
+        ASSERT_GT(sorter->pool()->usedBytes(), 0);
+        sorter->spill();
+        ASSERT_EQ(sorter->pool()->usedBytes(), 0);
       })));
 
   VectorFuzzer fuzzer({.vectorSize = 1024}, fuzzerPool_.get());
@@ -968,9 +970,9 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringInput) {
       memory::spillMemoryPool()->stats().peakBytes;
 
   for (int i = 0; i < numInputs; ++i) {
-    sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+    sorter->addInput(fuzzer.fuzzRow(inputType_));
   }
-  sortBuffer->noMoreInput();
+  sorter->noMoreInput();
 
   ASSERT_FALSE(spillStats.empty());
   ASSERT_GT(spillStats.spilledRows, 0);
@@ -988,11 +990,11 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringInput) {
   ASSERT_EQ(pool_->usedBytes(), 0);
 }
 
-DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringOutput) {
+DEBUG_ONLY_TEST_P(ExternalSorterTest, spillDuringOutput) {
   auto spillDirectory = TempDirectoryPath::create();
   const auto spillConfig = getSpillConfig(spillDirectory->getPath());
   exec::SpillStats spillStats;
-  auto sortBuffer = std::make_unique<SortBuffer>(
+  auto sorter = std::make_unique<ExternalSorter>(
       inputType_,
       sortColumnIndices_,
       sortCompareFlags_,
@@ -1004,11 +1006,11 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringOutput) {
 
   const int numInputs = 10;
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::exec::SortBuffer::noMoreInput",
-      std::function<void(SortBuffer*)>(([&](SortBuffer* sortBuffer) {
-        ASSERT_GT(sortBuffer->pool()->usedBytes(), 0);
-        sortBuffer->spill();
-        ASSERT_EQ(sortBuffer->pool()->usedBytes(), 0);
+      "facebook::velox::exec::ExternalSorter::noMoreInput",
+      std::function<void(ExternalSorter*)>(([&](ExternalSorter* sorter) {
+        ASSERT_GT(sorter->pool()->usedBytes(), 0);
+        sorter->spill();
+        ASSERT_EQ(sorter->pool()->usedBytes(), 0);
       })));
   VectorFuzzer fuzzer({.vectorSize = 1024}, fuzzerPool_.get());
 
@@ -1017,9 +1019,9 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringOutput) {
       memory::spillMemoryPool()->stats().peakBytes;
 
   for (int i = 0; i < numInputs; ++i) {
-    sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+    sorter->addInput(fuzzer.fuzzRow(inputType_));
   }
-  sortBuffer->noMoreInput();
+  sorter->noMoreInput();
 
   ASSERT_FALSE(spillStats.empty());
   ASSERT_GT(spillStats.spilledRows, 0);
@@ -1036,14 +1038,14 @@ DEBUG_ONLY_TEST_P(SortBufferTest, spillDuringOutput) {
   }
 }
 
-DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySortGetOutput) {
+DEBUG_ONLY_TEST_P(ExternalSorterTest, reserveMemorySortGetOutput) {
   for (bool spillEnabled : {false, true}) {
     SCOPED_TRACE(fmt::format("spillEnabled {}", spillEnabled));
 
     auto spillDirectory = TempDirectoryPath::create();
     const auto spillConfig = getSpillConfig(spillDirectory->getPath());
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -1056,14 +1058,14 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySortGetOutput) {
 
     const int numInputs{10};
     for (int i = 0; i < numInputs; ++i) {
-      sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+      sorter->addInput(fuzzer.fuzzRow(inputType_));
     }
 
     std::atomic_bool noMoreInput{false};
     SCOPED_TESTVALUE_SET(
-        "facebook::velox::exec::SortBuffer::noMoreInput",
-        std::function<void(SortBuffer*)>(
-            ([&](SortBuffer* sortBuffer) { noMoreInput.store(true); })));
+        "facebook::velox::exec::ExternalSorter::noMoreInput",
+        std::function<void(ExternalSorter*)>(
+            ([&](ExternalSorter* sorter) { noMoreInput.store(true); })));
 
     std::atomic_int numReserves{0};
     SCOPED_TESTVALUE_SET(
@@ -1075,9 +1077,9 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySortGetOutput) {
               }
             })));
 
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     // Sets an extreme large value to get output once to avoid test flakiness.
-    sortBuffer->getOutput(1'000'000);
+    sorter->getOutput(1'000'000);
     if (spillEnabled) {
       // Reserve memory for sort and getOutput.
       ASSERT_EQ(numReserves, 2);
@@ -1087,7 +1089,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySortGetOutput) {
   }
 }
 
-DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
+DEBUG_ONLY_TEST_P(ExternalSorterTest, reserveMemorySort) {
   struct {
     bool usePrefixSort;
     bool spillEnabled;
@@ -1102,7 +1104,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
     auto spillDirectory = TempDirectoryPath::create();
     auto spillConfig = getSpillConfig(spillDirectory->getPath(), usePrefixSort);
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -1117,7 +1119,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
     VectorFuzzer fuzzer({.vectorSize = 100}, spillSource.get());
 
     TestScopedSpillInjection scopedSpillInjection(0);
-    sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+    sorter->addInput(fuzzer.fuzzRow(inputType_));
 
     std::atomic_bool hasReserveMemory = false;
     // Reserve memory for sort.
@@ -1128,7 +1130,7 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
               hasReserveMemory.store(true);
             })));
 
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     if (spillEnabled) {
       // Reserve memory for sort.
       ASSERT_TRUE(hasReserveMemory);
@@ -1138,13 +1140,13 @@ DEBUG_ONLY_TEST_P(SortBufferTest, reserveMemorySort) {
   }
 }
 
-TEST_P(SortBufferTest, emptySpill) {
+TEST_P(ExternalSorterTest, emptySpill) {
   for (bool hasPostSpillData : {false, true}) {
     SCOPED_TRACE(fmt::format("hasPostSpillData {}", hasPostSpillData));
     auto spillDirectory = TempDirectoryPath::create();
     auto spillConfig = getSpillConfig(spillDirectory->getPath());
     exec::SpillStats spillStats;
-    auto sortBuffer = std::make_unique<SortBuffer>(
+    auto sorter = std::make_unique<ExternalSorter>(
         inputType_,
         sortColumnIndices_,
         sortCompareFlags_,
@@ -1154,18 +1156,18 @@ TEST_P(SortBufferTest, emptySpill) {
         &spillConfig,
         &spillStats);
 
-    sortBuffer->spill();
+    sorter->spill();
     if (hasPostSpillData) {
       VectorFuzzer fuzzer({.vectorSize = 1024}, fuzzerPool_.get());
-      sortBuffer->addInput(fuzzer.fuzzRow(inputType_));
+      sorter->addInput(fuzzer.fuzzRow(inputType_));
     }
-    sortBuffer->noMoreInput();
+    sorter->noMoreInput();
     ASSERT_TRUE(spillStats.empty());
   }
 }
 
 VELOX_INSTANTIATE_TEST_SUITE_P(
-    SortBufferTest,
-    SortBufferTest,
+    ExternalSorterTest,
+    ExternalSorterTest,
     testing::ValuesIn({false, true}));
 } // namespace facebook::velox::functions::test
