@@ -13,9 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/expression/CaseExprBase.h"
+#include <algorithm>
+
 #include "velox/expression/BooleanMix.h"
+#include "velox/expression/CaseExprBase.h"
 #include "velox/expression/FieldReference.h"
+#include "velox/expression/ScopedVarSetter.h"
 
 namespace facebook::velox::exec {
 namespace {
@@ -23,6 +26,15 @@ namespace {
 // Returns the number of WHEN, THEN and ELSE clauses.
 size_t numClauses(const std::vector<ExprPtr>& inputs, bool hasSubject) {
   return inputs.size() - (hasSubject ? 1 : 0);
+}
+
+template <typename TEval>
+EvalErrorsPtr
+evalCollectingErrors(EvalCtx& context, VectorPtr& result, TEval&& eval) {
+  ScopedVarSetter<EvalErrorsPtr> errorsSetter(context.errorsPtr(), nullptr);
+  ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
+  eval(result);
+  return std::move(*context.errorsPtr());
 }
 
 } // namespace
@@ -82,13 +94,19 @@ void CaseExprBase::evalSpecialForm(
   }
 
   VectorPtr subjectVector;
-  if (hasSubject_) {
-    subject()->eval(rows, context, subjectVector);
+  if (hasSubject_ && remainingRows->hasSelections()) {
+    auto subjectErrors =
+        evalCollectingErrors(context, subjectVector, [&](VectorPtr& result) {
+          subject()->eval(*remainingRows, context, result);
+        });
 
-    // Rows where the subject failed don't match any case.
     if (context.errors()) {
       context.deselectErrors(*remainingRows);
       remainingRows->updateBounds();
+    }
+
+    if (subjectErrors) {
+      resolveSubjectErrors(subjectErrors, *remainingRows, context, localResult);
     }
 
     // Route null subjects straight to ELSE when equality propagates nulls.
@@ -195,6 +213,93 @@ void CaseExprBase::evalSpecialForm(
   }
 
   context.moveOrCopyResult(localResult, rows, finalResult);
+}
+
+void CaseExprBase::resolveSubjectErrors(
+    const EvalErrorsPtr& errors,
+    SelectivityVector& rows,
+    EvalCtx& context,
+    VectorPtr& result) {
+  const auto end = std::min(errors->size(), rows.end());
+  if (rows.begin() >= end) {
+    return;
+  }
+  LocalSelectivityVector errorRows(context);
+  errorRows.get(rows.end(), false);
+  bits::andBits(
+      errorRows->asMutableRange().bits(),
+      rows.asRange().bits(),
+      errors->errorFlags(),
+      rows.begin(),
+      end);
+  errorRows->updateBounds();
+  if (!errorRows->hasSelections()) {
+    return;
+  }
+  rows.deselect(*errorRows);
+
+  if (type()->isComparable()) {
+    LocalSelectivityVector agreedRows(context, *errorRows);
+    auto value = evalCommonValue(*agreedRows, context);
+    if (agreedRows->hasSelections()) {
+      context.moveOrCopyResult(value, *agreedRows, result);
+      errorRows->deselect(*agreedRows);
+      if (!errorRows->hasSelections()) {
+        return;
+      }
+    }
+  }
+
+  if (context.throwOnError()) {
+    errors->throwFirstError(*errorRows);
+  }
+  context.addErrors(*errorRows, errors, *context.errorsPtr());
+}
+
+VectorPtr CaseExprBase::evalCommonValue(
+    SelectivityVector& rows,
+    EvalCtx& context) {
+  ScopedVarSetter throwOnError(context.mutableThrowOnError(), false);
+  ScopedVarSetter captureErrorDetails(
+      context.mutableCaptureErrorDetails(), false);
+  ScopedThreadSkipErrorDetails skipErrorDetails(true);
+  ScopedVarSetter<EvalErrorsPtr> errorsSetter(context.errorsPtr(), nullptr);
+
+  auto evalValue =
+      [&](size_t index, const SelectivityVector& valueRows, VectorPtr& result) {
+        context.errorsPtr()->reset();
+        if (index < numCases_) {
+          thenClause(index)->eval(valueRows, context, result);
+        } else if (hasElseClause_) {
+          elseClause()->eval(valueRows, context, result);
+        } else {
+          result = BaseVector::createNullConstant(
+              type(), valueRows.end(), context.pool());
+        }
+      };
+
+  VectorPtr value;
+  evalValue(0, rows, value);
+  context.deselectErrors(rows);
+  if (value == nullptr) {
+    rows.clearAll();
+  }
+
+  LocalSelectivityVector compareRows(context);
+  for (size_t i = 1; i <= numCases_ && rows.hasSelections(); ++i) {
+    compareRows.get(rows);
+    VectorPtr other;
+    evalValue(i, *compareRows, other);
+    const auto* errors = context.errors();
+    compareRows->applyToSelected([&](auto row) {
+      if (other == nullptr || (errors && errors->hasErrorAt(row)) ||
+          !value->equalValueAt(other.get(), row, row)) {
+        rows.setValid(row, false);
+      }
+    });
+    rows.updateBounds();
+  }
+  return value;
 }
 
 void CaseExprBase::computePropagatesNulls() {

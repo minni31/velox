@@ -2125,15 +2125,14 @@ TEST_P(ParameterizedExprTest, caseConditionErrorsWithNullResults) {
   };
 
   // Use two WHEN clauses to exercise CaseExpr rather than lowering to IF.
-  for (const auto* expression :
-       {"switch(1 / 0 > 0, c0)",
-        "case 1 when 1 / 0 then c0 when 2 then c0 else c0 end",
-        "case 1 / 0 when 1 then c0 when 2 then c0 else c0 end",
-        "if(coalesce(c0, 1) / 0 > 0, c0, c0)",
-        "if(c1 / 0 > 0, c0 + c1, c0 + c1)",
-        "case 1 when coalesce(c0, 1) / 0 then c0 when 2 then c0 else c0 end",
-        "case c1 when c1 / 0 then c0 + c1 when 2 then c0 * c1 else c0 - c1 end",
-        "case coalesce(c0, 1) / 0 when 1 then c0 when 2 then c0 else c0 end"}) {
+  for (
+      const auto* expression :
+      {"switch(1 / 0 > 0, c0)",
+       "case 1 when 1 / 0 then c0 when 2 then c0 else c0 end",
+       "if(coalesce(c0, 1) / 0 > 0, c0, c0)",
+       "if(c1 / 0 > 0, c0 + c1, c0 + c1)",
+       "case 1 when coalesce(c0, 1) / 0 then c0 when 2 then c0 else c0 end",
+       "case c1 when c1 / 0 then c0 + c1 when 2 then c0 * c1 else c0 - c1 end"}) {
     SCOPED_TRACE(expression);
     VELOX_ASSERT_USER_THROW(evaluate(expression, input), "division by zero");
     VELOX_ASSERT_USER_THROW(evaluateSimplified(expression), "division by zero");
@@ -2167,6 +2166,43 @@ TEST_P(ParameterizedExprTest, caseNullSubject) {
       "case c0 when coalesce(c0, 1) / coalesce(c0, 0) "
       "then 11 when 2 then 33 else 22 end",
       makeFlatVector<int64_t>({22, 11, 33, 22}));
+}
+
+TEST_P(ParameterizedExprTest, caseSubjectErrorWithEqualResults) {
+  const auto input = makeRowVector(
+      {makeNullableFlatVector<int64_t>({0, 1, -2, std::nullopt, 7, -9}),
+       makeNullableFlatVector<int64_t>({0, 0, 0, std::nullopt, 2, 5})});
+  auto evaluateSimplified = [&](const std::string& expression) {
+    auto exprSet = compileExpression<exec::ExprSetSimplified>(
+        expression, asRowType(input->type()));
+    return evaluate(exprSet.get(), input);
+  };
+
+  const auto check = [&](const std::string& expression,
+                         const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, input));
+    assertEqualVectors(expected, evaluateSimplified(expression));
+  };
+
+  const auto equalResults =
+      "case coalesce(c0, 1) / 0 when 5 then c0 when 6 then c0 else c0 end";
+  check(equalResults, input->childAt(0));
+  check(fmt::format("try({})", equalResults), input->childAt(0));
+  check(
+      "case 1 / 0 when 5 then cast(null as bigint) when 6 then null end",
+      BaseVector::createNullConstant(BIGINT(), input->size(), pool()));
+
+  const auto differentResults =
+      "case 10 / c1 when 5 then c0 when 2 then abs(c0) else c0 end";
+  VELOX_ASSERT_USER_THROW(
+      evaluate(differentResults, input), "division by zero");
+  VELOX_ASSERT_USER_THROW(
+      evaluateSimplified(differentResults), "division by zero");
+  check(
+      fmt::format("try({})", differentResults),
+      makeNullableFlatVector<int64_t>(
+          {0, 1, std::nullopt, std::nullopt, 7, 9}));
 }
 
 TEST_P(ParameterizedExprTest, switchExprWithNull) {
