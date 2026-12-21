@@ -2283,7 +2283,7 @@ TEST_F(CudfWindowTest, nullRowsBoundFallback) {
 
   std::string reason;
   EXPECT_FALSE(cudf_velox::CudfWindow::canRunOnGPU(*plan, &reason));
-  EXPECT_EQ(reason, "Window frame offset must not be null");
+  EXPECT_EQ(reason, "NULL frame offset is not supported");
 }
 
 TEST_F(CudfWindowTest, oversizedRowsBoundsFallback) {
