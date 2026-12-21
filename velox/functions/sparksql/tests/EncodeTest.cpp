@@ -74,6 +74,40 @@ class EncodeTest : public SparkFunctionBaseTest {
         errorMessage);
   }
 
+  struct BoundaryGolden {
+    const char* charset;
+    std::string asciiPattern;
+    // Output bytes for one scalar or one replacement.
+    std::string encodedUnit;
+    std::string bom;
+    bool singleByte;
+  };
+
+  void assertAsciiPaddedEncoding(
+      const BoundaryGolden& golden,
+      size_t length,
+      const std::string& bytes,
+      size_t numEncodedUnits,
+      bool replaceUnmappable) {
+    ASSERT_GE(length, bytes.size());
+    const auto numAscii = length - bytes.size();
+    const std::string ascii(numAscii, 'A');
+    const auto encodedAscii = repeat(golden.asciiPattern, numAscii);
+    const auto encodedBytes = repeat(golden.encodedUnit, numEncodedUnits);
+    for (const bool asciiLeading : {false, true}) {
+      SCOPED_TRACE(asciiLeading);
+      const auto input = asciiLeading ? ascii + bytes : bytes + ascii;
+      if (golden.singleByte && !replaceUnmappable) {
+        assertUnmappable(input, golden.charset);
+      } else {
+        const auto expected = golden.bom +
+            (asciiLeading ? encodedAscii + encodedBytes
+                          : encodedBytes + encodedAscii);
+        assertEncoding(input, golden.charset, expected);
+      }
+    }
+  }
+
   // Encodes and returns the raw output bytes, asserting a value was produced.
   std::vector<uint8_t> encodeBytes(
       const std::optional<std::string>& input,
@@ -793,15 +827,8 @@ TEST_F(EncodeTest, malformedUtf8) {
 }
 
 TEST_F(EncodeTest, malformedUtf8Boundaries) {
-  struct Golden {
-    const char* charset;
-    std::string asciiPattern;
-    std::string replacement;
-    std::string bom;
-    bool singleByte;
-  };
   // Pin JDK output bytes and replacement grouping independently of the decoder.
-  const std::vector<Golden> goldens{
+  const std::vector<BoundaryGolden> goldens{
       {"UTF-8", "A", "\xEF\xBF\xBD", "", false},
       {"UTF-16BE", std::string("\x00\x41", 2), "\xFF\xFD", "", false},
       {"UTF-16LE", std::string("\x41\x00", 2), "\xFD\xFF", "", false},
@@ -835,7 +862,7 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
       SCOPED_TRACE(golden.charset);
       for (const size_t length : {11, 12, 13, 31, 32, 63, 64, 65}) {
         SCOPED_TRACE(length);
-        const auto denseReplacement = repeat(golden.replacement, length);
+        const auto denseReplacement = repeat(golden.encodedUnit, length);
         const std::string denseMalformed(length, '\xFF');
         if (golden.singleByte && !replaceUnmappable) {
           assertUnmappable(denseMalformed, golden.charset);
@@ -845,22 +872,8 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
         }
         for (const auto& [bytes, numReplacements] : malformed) {
           SCOPED_TRACE(::testing::PrintToString(toBytes(bytes)));
-          const auto numAscii = length - bytes.size();
-          const std::string ascii(numAscii, 'A');
-          const auto encodedAscii = repeat(golden.asciiPattern, numAscii);
-          const auto replacement = repeat(golden.replacement, numReplacements);
-          for (const bool asciiLeading : {false, true}) {
-            SCOPED_TRACE(asciiLeading);
-            const auto input = asciiLeading ? ascii + bytes : bytes + ascii;
-            if (golden.singleByte && !replaceUnmappable) {
-              assertUnmappable(input, golden.charset);
-              continue;
-            }
-            const auto expected = golden.bom +
-                (asciiLeading ? encodedAscii + replacement
-                              : replacement + encodedAscii);
-            assertEncoding(input, golden.charset, expected);
-          }
+          assertAsciiPaddedEncoding(
+              golden, length, bytes, numReplacements, replaceUnmappable);
         }
       }
     }
@@ -868,14 +881,7 @@ TEST_F(EncodeTest, malformedUtf8Boundaries) {
 }
 
 TEST_F(EncodeTest, standardValidBoundaries) {
-  struct Golden {
-    const char* charset;
-    std::string asciiPattern;
-    std::string encoded;
-    std::string bom;
-    bool singleByte;
-  };
-  const std::vector<Golden> goldens{
+  const std::vector<BoundaryGolden> goldens{
       {"UTF-8", "A", "\xF4\x8F\xBF\xBF", "", false},
       {"UTF-16BE", std::string("\x00\x41", 2), "\xDB\xFF\xDF\xFF", "", false},
       {"UTF-16LE", std::string("\x41\x00", 2), "\xFF\xDB\xFF\xDF", "", false},
@@ -909,22 +915,8 @@ TEST_F(EncodeTest, standardValidBoundaries) {
         if (length < scalar.size()) {
           continue;
         }
-        const auto padding =
-            repeat(golden.asciiPattern, length - scalar.size());
-        for (const bool asciiLeading : {false, true}) {
-          SCOPED_TRACE(asciiLeading);
-          const std::string inputPadding(length - scalar.size(), 'A');
-          const auto input =
-              asciiLeading ? inputPadding + scalar : scalar + inputPadding;
-          if (golden.singleByte && !replaceUnmappable) {
-            assertUnmappable(input, golden.charset);
-            continue;
-          }
-          const auto expected = golden.bom +
-              (asciiLeading ? padding + golden.encoded
-                            : golden.encoded + padding);
-          assertEncoding(input, golden.charset, expected);
-        }
+        assertAsciiPaddedEncoding(
+            golden, length, scalar, /*numEncodedUnits=*/1, replaceUnmappable);
       }
     }
   }
