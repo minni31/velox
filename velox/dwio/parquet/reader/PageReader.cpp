@@ -208,24 +208,25 @@ const char* PageReader::readBytes(int32_t size, BufferPtr& copy) {
   return copy->as<char>();
 }
 
-const char* PageReader::decompressData(
-    const char* pageData,
+void decompressPage(
+    common::CompressionKind codec,
+    const char* input,
     uint32_t compressedSize,
-    uint32_t uncompressedSize) {
-  dwio::common::ensureCapacity<char>(
-      decompressedData_, uncompressedSize, &pool_);
-  auto* dest = decompressedData_->asMutable<char>();
-
-  switch (codec_) {
+    char* output,
+    uint32_t uncompressedSize,
+    memory::MemoryPool& pool,
+    folly::FunctionRef<std::string()> streamName) {
+  // NOLINTNEXTLINE(clang-diagnostic-switch-enum)
+  switch (codec) {
     case common::CompressionKind::CompressionKind_SNAPPY: {
       size_t actualUncompressedSize;
       VELOX_CHECK(
           snappy::GetUncompressedLength(
-              pageData, compressedSize, &actualUncompressedSize),
+              input, compressedSize, &actualUncompressedSize),
           "Snappy: failed to get uncompressed length from corrupt data");
       VELOX_CHECK_EQ(actualUncompressedSize, uncompressedSize);
       VELOX_CHECK(
-          snappy::RawUncompress(pageData, compressedSize, dest),
+          snappy::RawUncompress(input, compressedSize, output),
           "Snappy decompression failed");
       break;
     }
@@ -234,7 +235,7 @@ const char* PageReader::decompressData(
           ZSTD_createDCtx(), ZSTD_freeDCtx};
       VELOX_CHECK_NOT_NULL(zstdCtx);
       const auto actualUncompressedSize = ZSTD_decompressDCtx(
-          zstdCtx.get(), dest, uncompressedSize, pageData, compressedSize);
+          zstdCtx.get(), output, uncompressedSize, input, compressedSize);
       VELOX_CHECK(
           !ZSTD_isError(actualUncompressedSize),
           "ZSTD decompression failed: {}",
@@ -252,9 +253,9 @@ const char* PageReader::decompressData(
       const auto inflateGuard = folly::makeGuard([&] { inflateEnd(&stream); });
       // zlib's next_in is not const even though inflate only reads it.
       // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-      stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(pageData));
+      stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input));
       stream.avail_in = compressedSize;
-      stream.next_out = reinterpret_cast<Bytef*>(dest);
+      stream.next_out = reinterpret_cast<Bytef*>(output);
       stream.avail_out = uncompressedSize;
       ret = inflate(&stream, Z_FINISH);
       VELOX_CHECK(
@@ -270,25 +271,40 @@ const char* PageReader::decompressData(
       // page, which the shared decompressor handles correctly.
       std::unique_ptr<dwio::common::SeekableInputStream> inputStream =
           std::make_unique<dwio::common::SeekableArrayInputStream>(
-              pageData, compressedSize, 0);
-      auto streamDebugInfo =
-          fmt::format("Page Reader: Stream {}", inputStream_->getName());
+              input, compressedSize, 0);
       std::unique_ptr<dwio::common::SeekableInputStream> decompressedStream =
           dwio::common::compression::createDecompressor(
-              codec_,
+              codec,
               std::move(inputStream),
               uncompressedSize,
-              pool_,
-              getParquetDecompressionOptions(codec_),
-              streamDebugInfo,
+              pool,
+              getParquetDecompressionOptions(codec),
+              streamName(),
               nullptr,
               true,
               compressedSize);
-      decompressedStream->readFully(dest, uncompressedSize);
+      decompressedStream->readFully(output, uncompressedSize);
       break;
     }
   }
+}
 
+const char* PageReader::decompressData(
+    const char* pageData,
+    uint32_t compressedSize,
+    uint32_t uncompressedSize) {
+  dwio::common::ensureCapacity<char>(
+      decompressedData_, uncompressedSize, &pool_);
+  decompressPage(
+      codec_,
+      pageData,
+      compressedSize,
+      decompressedData_->asMutable<char>(),
+      uncompressedSize,
+      pool_,
+      [&]() {
+        return fmt::format("Page Reader: Stream {}", inputStream_->getName());
+      });
   return decompressedData_->as<char>();
 }
 
@@ -532,6 +548,35 @@ void PageReader::readDictionaryBytes(char* dest, int32_t numBytes) {
   stats_.accumulateStat(ParquetRuntimeStats::kPageLoadTimeNsMetric, readNs);
 }
 
+namespace {
+
+// Converts 'numValues' big-endian decimals of 'typeLength' bytes each, packed
+// at the start of 'data', to 'T' in place. Values no wider than 'T' are
+// converted from the end and wider values from the start, so that writing an
+// output value overwrites only input values that are already converted.
+template <typename T>
+void decimalsFromBigEndianInPlace(
+    char* data,
+    int32_t numValues,
+    int32_t typeLength) {
+  auto* values = reinterpret_cast<T*>(data);
+  const auto convert = [&](int32_t i) {
+    values[i] = decimalFromBigEndian<T>(std::string_view(
+        data + static_cast<int64_t>(i) * typeLength, typeLength));
+  };
+  if (typeLength <= static_cast<int32_t>(sizeof(T))) {
+    for (auto i = numValues - 1; i >= 0; --i) {
+      convert(i);
+    }
+  } else {
+    for (auto i = 0; i < numValues; ++i) {
+      convert(i);
+    }
+  }
+}
+
+} // namespace
+
 void PageReader::prepareDictionary(const PageHeader& pageHeader) {
   dictionary_.numValues = *pageHeader.dictionary_page_header()->num_values();
   VELOX_CHECK_GE(
@@ -673,55 +718,19 @@ void PageReader::prepareDictionary(const PageHeader& pageHeader) {
           dictionary_.numValues,
           veloxTypeLength,
           "FIXED_LEN_BYTE_ARRAY dictionary Velox byte size");
-      VELOX_CHECK_LE(numParquetBytes, numVeloxBytes);
-      dictionary_.values = AlignedBuffer::allocate<char>(numVeloxBytes, &pool_);
+      dictionary_.values = AlignedBuffer::allocate<char>(
+          std::max(numParquetBytes, numVeloxBytes), &pool_);
       auto data = dictionary_.values->asMutable<char>();
       readDictionaryBytes(data, numParquetBytes);
+      // Parquet decimal values have a fixed typeLength_ and are in big-endian
+      // layout.
       if (type_->type()->isShortDecimal()) {
-        // Parquet decimal values have a fixed typeLength_ and are in big-endian
-        // layout.
-        if (numParquetBytes < numVeloxBytes) {
-          auto values = dictionary_.values->asMutable<int64_t>();
-          for (auto i = dictionary_.numValues - 1; i >= 0; --i) {
-            // Expand the Parquet type length values to Velox type length.
-            // We start from the end to allow in-place expansion.
-            auto sourceValue = data + (i * parquetTypeLength);
-            int64_t value = *sourceValue >= 0 ? 0 : -1;
-            memcpy(
-                reinterpret_cast<uint8_t*>(&value) + veloxTypeLength -
-                    parquetTypeLength,
-                sourceValue,
-                parquetTypeLength);
-            values[i] = value;
-          }
-        }
-        auto values = dictionary_.values->asMutable<int64_t>();
-        for (auto i = 0; i < dictionary_.numValues; ++i) {
-          values[i] = __builtin_bswap64(values[i]);
-        }
+        decimalsFromBigEndianInPlace<int64_t>(
+            data, dictionary_.numValues, parquetTypeLength);
         break;
       } else if (type_->type()->isLongDecimal()) {
-        // Parquet decimal values have a fixed typeLength_ and are in big-endian
-        // layout.
-        if (numParquetBytes < numVeloxBytes) {
-          auto values = dictionary_.values->asMutable<int128_t>();
-          for (auto i = dictionary_.numValues - 1; i >= 0; --i) {
-            // Expand the Parquet type length values to Velox type length.
-            // We start from the end to allow in-place expansion.
-            auto sourceValue = data + (i * parquetTypeLength);
-            int128_t value = *sourceValue >= 0 ? 0 : -1;
-            memcpy(
-                reinterpret_cast<uint8_t*>(&value) + veloxTypeLength -
-                    parquetTypeLength,
-                sourceValue,
-                parquetTypeLength);
-            values[i] = value;
-          }
-        }
-        auto values = dictionary_.values->asMutable<int128_t>();
-        for (auto i = 0; i < dictionary_.numValues; ++i) {
-          values[i] = bits::builtin_bswap128(values[i]);
-        }
+        decimalsFromBigEndianInPlace<int128_t>(
+            data, dictionary_.numValues, parquetTypeLength);
         break;
       }
       VELOX_UNSUPPORTED(
@@ -915,22 +924,14 @@ void PageReader::makeDecoder() {
           }
           break;
         case thrift::Type::FIXED_LEN_BYTE_ARRAY:
-          if (type_->type()->isVarbinary() || type_->type()->isVarchar()) {
-            if (stringDecoder_) {
-              stringDecoder_->reset(
-                  pageData_, pageData_ + encodedDataSize_, type_->typeLength_);
-            } else {
-              stringDecoder_ = std::make_unique<StringDecoder>(
-                  pageData_, pageData_ + encodedDataSize_, type_->typeLength_);
-            }
+          // Strings and big-endian decimals are both read as fixed-length
+          // byte strings.
+          if (stringDecoder_) {
+            stringDecoder_->reset(
+                pageData_, pageData_ + encodedDataSize_, type_->typeLength_);
           } else {
-            directDecoder_ =
-                std::make_unique<dwio::common::DirectDecoder<true>>(
-                    std::make_unique<dwio::common::SeekableArrayInputStream>(
-                        pageData_, encodedDataSize_),
-                    false,
-                    type_->typeLength_,
-                    true);
+            stringDecoder_ = std::make_unique<StringDecoder>(
+                pageData_, pageData_ + encodedDataSize_, type_->typeLength_);
           }
           break;
         default: {
@@ -975,15 +976,31 @@ void PageReader::makeDecoder() {
           VELOX_UNSUPPORTED("RLE decoder only supports BOOLEAN");
       }
       break;
-    case Encoding::DELTA_BYTE_ARRAY:
-      if (parquetType == thrift::Type::BYTE_ARRAY) {
-        if (!deltaByteArrDecoder_) {
-          deltaByteArrDecoder_ = std::make_unique<DeltaByteArrayDecoder>();
-        }
-        deltaByteArrDecoder_->reset(pageData_);
-        break;
+    case Encoding::DELTA_BYTE_ARRAY: {
+      // Decimals are supported as FIXED_LEN_BYTE_ARRAY only. Other types are
+      // read as strings from BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY.
+      // TODO: Support BYTE_ARRAY decimals, which also need PLAIN and
+      // dictionary page support.
+      const bool isSupported =
+          parquetType == thrift::Type::FIXED_LEN_BYTE_ARRAY ||
+          (parquetType == thrift::Type::BYTE_ARRAY &&
+           !type_->type()->isDecimal());
+      if (!isSupported) {
+        VELOX_UNSUPPORTED(
+            "DELTA_BYTE_ARRAY encoding is supported only for FIXED_LEN_BYTE_ARRAY columns and non-decimal BYTE_ARRAY columns. Parquet type: {}, Velox type: {}",
+            parquetType,
+            type_->type());
       }
-      [[fallthrough]];
+      if (!deltaByteArrDecoder_) {
+        deltaByteArrDecoder_ = std::make_unique<DeltaByteArrayDecoder>();
+      }
+      deltaByteArrDecoder_->reset(
+          pageData_,
+          parquetType == thrift::Type::FIXED_LEN_BYTE_ARRAY
+              ? std::optional<int32_t>(type_->typeLength_)
+              : std::nullopt);
+      break;
+    }
     case Encoding::BYTE_STREAM_SPLIT: {
       // Decode the split byte streams into a flat buffer, then use
       // DirectDecoder to serve values through the standard visitor path.
@@ -1059,25 +1076,43 @@ void PageReader::skip(int64_t numRows) {
     return;
   }
 
-  // Skip the decoder
-  if (isDictionary()) {
-    dictionaryIdDecoder_->skip(toSkip);
-  } else if (directDecoder_) {
-    directDecoder_->skip(toSkip);
-  } else if (stringDecoder_) {
-    stringDecoder_->skip(toSkip);
-  } else if (booleanDecoder_) {
-    booleanDecoder_->skip(toSkip);
-  } else if (deltaBpDecoder_) {
-    deltaBpDecoder_->skip(toSkip);
-  } else if (deltaByteArrDecoder_) {
-    deltaByteArrDecoder_->skip(toSkip);
-  } else if (deltaLengthByteArrDecoder_) {
-    deltaLengthByteArrDecoder_->skip(toSkip);
-  } else if (rleBooleanDecoder_) {
-    rleBooleanDecoder_->skip(toSkip);
-  } else {
-    VELOX_FAIL("No decoder to skip");
+  // Skip the decoder of the current page. Decoders of earlier pages may also be
+  // set.
+  switch (encoding_) {
+    case Encoding::RLE_DICTIONARY:
+    case Encoding::PLAIN_DICTIONARY:
+      dictionaryIdDecoder_->skip(toSkip);
+      break;
+    case Encoding::PLAIN:
+      switch (type_->parquetType_.value()) {
+        case thrift::Type::BOOLEAN:
+          booleanDecoder_->skip(toSkip);
+          break;
+        case thrift::Type::BYTE_ARRAY:
+        case thrift::Type::FIXED_LEN_BYTE_ARRAY:
+          stringDecoder_->skip(toSkip);
+          break;
+        default:
+          directDecoder_->skip(toSkip);
+      }
+      break;
+    case Encoding::DELTA_BINARY_PACKED:
+      deltaBpDecoder_->skip(toSkip);
+      break;
+    case Encoding::RLE:
+      rleBooleanDecoder_->skip(toSkip);
+      break;
+    case Encoding::DELTA_BYTE_ARRAY:
+      deltaByteArrDecoder_->skip(toSkip);
+      break;
+    case Encoding::BYTE_STREAM_SPLIT:
+      directDecoder_->skip(toSkip);
+      break;
+    case Encoding::DELTA_LENGTH_BYTE_ARRAY:
+      deltaLengthByteArrDecoder_->skip(toSkip);
+      break;
+    default:
+      VELOX_UNREACHABLE("No decoder to skip for encoding: {}", encoding_);
   }
 }
 
