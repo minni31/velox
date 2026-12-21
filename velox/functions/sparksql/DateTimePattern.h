@@ -19,13 +19,17 @@
 
 namespace facebook::velox::functions::sparksql {
 
-/// Throws a user error if 'pattern' uses datetime pattern letters that Spark
-/// rejects before it builds a formatter. Text inside single quotes is not
-/// checked. Outside quotes, these are rejected:
+/// Throws a user error if 'pattern' is a datetime pattern that Spark rejects.
+/// Text inside single quotes is not checked. Outside quotes, these are
+/// rejected:
 /// - The week-based letters Y, W, w, u, e and c.
 /// - The letters A, B, n, N and p.
 /// - The letters E, F, q and Q when 'isParsing' is true.
 /// - Five or more consecutive G, M, L, E, Q or q, or seven or more y.
+/// - Letters that java.time.format.DateTimeFormatter does not recognize, such
+///   as C.
+/// - The reserved characters #, { and }.
+/// - A ']' that does not close an optional section opened by '['.
 void validateDateTimePattern(std::string_view pattern, bool isParsing);
 
 } // namespace facebook::velox::functions::sparksql

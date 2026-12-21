@@ -109,5 +109,66 @@ TEST(DateTimePatternTest, quotedText) {
   }
 }
 
+TEST(DateTimePatternTest, reservedCharacters) {
+  for (const auto character : {'#', '{', '}'}) {
+    const auto pattern = fmt::format("yyyy{}", character);
+    SCOPED_TRACE(pattern);
+    const auto message = fmt::format(
+        "Datetime pattern contains reserved character: {}", character);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/true), message);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/false), message);
+    validateDateTimePattern(
+        fmt::format("yyyy'{}'", character), /*isParsing=*/true);
+  }
+
+  // Spark's letter checks run first.
+  VELOX_ASSERT_USER_THROW(
+      validateDateTimePattern("#e", /*isParsing=*/false),
+      "Week-based datetime pattern letter is not supported: e");
+}
+
+TEST(DateTimePatternTest, optionalSections) {
+  for (const auto* pattern :
+       {"[yyyy]", "yyyy[-MM]", "[yyyy[-MM]]", "[yyyy", "yyyy']'"}) {
+    SCOPED_TRACE(pattern);
+    validateDateTimePattern(pattern, /*isParsing=*/true);
+  }
+
+  // A quoted '[' does not open a section.
+  for (const auto* pattern : {"yyyy]", "[yyyy]]", "'['yyyy]"}) {
+    SCOPED_TRACE(pattern);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/false),
+        "Datetime pattern contains ']' without previous '['");
+  }
+}
+
+TEST(DateTimePatternTest, unrecognizedLetters) {
+  for (const auto letter :
+       {'b', 'C', 'f', 'i', 'I', 'j', 'J', 'l', 'o', 'P', 'r', 'R', 't', 'T'}) {
+    const auto pattern = fmt::format("yyyy {}", letter);
+    SCOPED_TRACE(pattern);
+    const auto message =
+        fmt::format("Unrecognized datetime pattern letter: {}", letter);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/true), message);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/false), message);
+    validateDateTimePattern(
+        fmt::format("yyyy '{}'", letter), /*isParsing=*/false);
+  }
+
+  validateDateTimePattern(
+      "G y D M L d Q q E F a h K k H m s S VV v z O X x Z g",
+      /*isParsing=*/false);
+
+  // Spark's letter checks run first.
+  VELOX_ASSERT_USER_THROW(
+      validateDateTimePattern("C A", /*isParsing=*/false),
+      "Datetime pattern letter is not supported: A");
+}
+
 } // namespace
 } // namespace facebook::velox::functions::sparksql
