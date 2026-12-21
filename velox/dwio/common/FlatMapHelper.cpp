@@ -23,34 +23,6 @@
 #include "velox/vector/DictionaryVector.h"
 
 namespace facebook::velox::dwio::common::flatmap {
-namespace {
-
-// Describes capacity requirements without slicing vectors or their buffers.
-struct VectorRange {
-  const BaseVector* vector;
-  vector_size_t offset;
-  vector_size_t size;
-};
-
-std::vector<VectorRange> wholeVectorRanges(
-    const std::vector<const BaseVector*>& vectors) {
-  std::vector<VectorRange> ranges;
-  ranges.reserve(vectors.size());
-  for (auto* vector : vectors) {
-    VELOX_CHECK_NOT_NULL(vector);
-    ranges.push_back({vector, 0, vector->size()});
-  }
-  return ranges;
-}
-
-void initializeVectorFromRanges(
-    VectorPtr& vector,
-    const TypePtr& type,
-    memory::MemoryPool& pool,
-    const std::vector<VectorRange>& ranges);
-
-} // namespace
-
 namespace detail {
 
 void reset(
@@ -85,6 +57,34 @@ void reset(
   vector->BaseVector::resize(0);
 }
 
+} // namespace detail
+
+namespace {
+
+// Describes capacity requirements without slicing vectors or their buffers.
+struct VectorRange {
+  const BaseVector* vector;
+  vector_size_t offset;
+  vector_size_t size;
+};
+
+std::vector<VectorRange> wholeVectorRanges(
+    const std::vector<const BaseVector*>& vectors) {
+  std::vector<VectorRange> ranges;
+  ranges.reserve(vectors.size());
+  for (auto* vector : vectors) {
+    VELOX_CHECK_NOT_NULL(vector);
+    ranges.push_back({vector, 0, vector->size()});
+  }
+  return ranges;
+}
+
+void initializeVectorFromRanges(
+    VectorPtr& vector,
+    const TypePtr& type,
+    memory::MemoryPool& pool,
+    const std::vector<VectorRange>& ranges);
+
 void initializeStringVector(
     VectorPtr& vector,
     const TypePtr& type,
@@ -118,10 +118,6 @@ void initializeStringVector(
     flatVector->addStringBuffer(buffer);
   }
 }
-
-} // namespace detail
-
-namespace {
 
 // initialize flat vector that can fit all the vectors appended
 template <TypeKind K>
@@ -161,7 +157,7 @@ void initializeVectorImpl<TypeKind::VARCHAR>(
     const TypePtr& type,
     memory::MemoryPool& pool,
     const std::vector<VectorRange>& ranges) {
-  detail::initializeStringVector(vector, type, pool, ranges);
+  initializeStringVector(vector, type, pool, ranges);
 }
 
 template <>
@@ -170,7 +166,7 @@ void initializeVectorImpl<TypeKind::VARBINARY>(
     const TypePtr& type,
     memory::MemoryPool& pool,
     const std::vector<VectorRange>& ranges) {
-  detail::initializeStringVector(vector, type, pool, ranges);
+  initializeStringVector(vector, type, pool, ranges);
 }
 
 void addVectorRange(

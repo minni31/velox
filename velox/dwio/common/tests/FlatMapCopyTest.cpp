@@ -23,6 +23,23 @@
 namespace facebook::velox::dwio::common::flatmap {
 namespace {
 
+void copyRows(
+    BaseVector& target,
+    vector_size_t targetIndex,
+    const BaseVector& source,
+    vector_size_t sourceIndex,
+    vector_size_t count,
+    bool useCopyOne) {
+  const auto& type = source.type();
+  if (!useCopyOne) {
+    copy(type, target, targetIndex, source, sourceIndex, count);
+    return;
+  }
+  for (vector_size_t i = 0; i < count; ++i) {
+    copyOne(type, target, targetIndex + i, source, sourceIndex + i);
+  }
+}
+
 class FlatMapCopyTest : public testing::Test,
                         public velox::test::VectorTestBase {
  protected:
@@ -111,17 +128,11 @@ TEST_F(FlatMapCopyTest, nestedDictionaryArrays) {
   auto source = BaseVector::wrapInDictionary(
       nullptr, makeIndices({1, 0, 1, 2}), 4, innerDictionary);
   const auto& type = source->type();
-  for (bool copyOneValue : {false, true}) {
-    SCOPED_TRACE(copyOneValue);
+  for (bool useCopyOne : {false, true}) {
+    SCOPED_TRACE(useCopyOne);
     VectorPtr result;
     initializeVector(result, type, *pool(), {source.get()});
-    if (copyOneValue) {
-      for (vector_size_t row = 0; row < source->size(); ++row) {
-        copyOne(type, *result, row, *source, row);
-      }
-    } else {
-      copy(type, *result, 0, *source, 0, source->size());
-    }
+    copyRows(*result, 0, *source, 0, source->size(), useCopyOne);
 
     velox::test::assertEqualVectors(
         makeArrayVectorFromJson<int64_t>({"[10]", "[]", "[10]", "[20, 21]"}),
@@ -132,10 +143,10 @@ TEST_F(FlatMapCopyTest, nestedDictionaryArrays) {
 
 TEST_F(FlatMapCopyTest, dictionaryArrayNulls) {
   for (bool hasDictionaryNulls : {false, true}) {
-    for (bool copyOneRow : {false, true}) {
+    for (bool useCopyOne : {false, true}) {
       SCOPED_TRACE(
           testing::Message() << "hasDictionaryNulls=" << hasDictionaryNulls
-                             << ", copyOneRow=" << copyOneRow);
+                             << ", useCopyOne=" << useCopyOne);
       auto alphabet = makeArrayVectorFromJson<int64_t>(
           {"[10, null]", "null", "[]", "[30]"});
       auto source = BaseVector::wrapInDictionary(
@@ -152,13 +163,7 @@ TEST_F(FlatMapCopyTest, dictionaryArrayNulls) {
           result, type, *pool(), {prefix.get(), source.get(), suffix.get()});
 
       copyOne(type, *result, 0, *prefix, 0);
-      if (copyOneRow) {
-        for (vector_size_t i = 0; i < source->size(); ++i) {
-          copyOne(type, *result, i + 1, *source, i);
-        }
-      } else {
-        copy(type, *result, 1, *source, 0, source->size());
-      }
+      copyRows(*result, 1, *source, 0, source->size(), useCopyOne);
       ASSERT_EQ(result->size(), 6);
       copyOne(type, *result, 6, *suffix, 0);
 
@@ -223,25 +228,16 @@ TEST_F(FlatMapCopyTest, nullRowsWithNestedCollections) {
       [](vector_size_t row) { return row == 1 || row == 2; });
   const auto& type = source->type();
 
-  for (bool bulkCopy : {false, true}) {
-    SCOPED_TRACE(bulkCopy);
+  for (bool useCopyOne : {true, false}) {
+    SCOPED_TRACE(useCopyOne);
     VectorPtr result;
     initializeVector(result, type, *pool(), {source.get()});
-    const auto copyRows = [&](vector_size_t start, vector_size_t count) {
-      if (bulkCopy) {
-        copy(type, *result, start, *source, start, count);
-      } else {
-        for (auto row = start; row < start + count; ++row) {
-          copyOne(type, *result, row, *source, row);
-        }
-      }
-    };
 
     auto* resultRow = result->as<RowVector>();
     auto* array = resultRow->childAt(0)->as<ArrayVector>();
     auto* nestedRow = resultRow->childAt(1)->as<RowVector>();
     auto* map = nestedRow->childAt(0)->as<MapVector>();
-    copyRows(0, 1);
+    copyRows(*result, 0, *source, 0, 1, useCopyOne);
     // Use nonzero sentinels to verify null rows initialize empty child ranges.
     for (auto* collection :
          {static_cast<ArrayVectorBase*>(array),
@@ -252,7 +248,7 @@ TEST_F(FlatMapCopyTest, nullRowsWithNestedCollections) {
           const_cast<vector_size_t*>(collection->rawSizes()) + 1, 2, 10);
     }
 
-    copyRows(1, 2);
+    copyRows(*result, 1, *source, 1, 2, useCopyOne);
     for (vector_size_t row = 1; row <= 2; ++row) {
       ASSERT_EQ(array->rawOffsets()[row], 2);
       ASSERT_EQ(array->rawSizes()[row], 0);
@@ -261,7 +257,7 @@ TEST_F(FlatMapCopyTest, nullRowsWithNestedCollections) {
       EXPECT_TRUE(nestedRow->childAt(1)->isNullAt(row));
     }
 
-    copyRows(3, 1);
+    copyRows(*result, 3, *source, 3, 1, useCopyOne);
     velox::test::assertEqualVectors(source, result);
     result->validate();
   }
