@@ -1019,7 +1019,15 @@ void AggregationFuzzer::verifyAggregation(
   const auto node = dynamic_cast<const core::AggregationNode*>(plan.get());
   VELOX_CHECK_NOT_NULL(node);
 
-  auto resultOrError = execute(plan);
+  const bool hasDistinctAggregate = std::any_of(
+      node->aggregates().begin(),
+      node->aggregates().end(),
+      [](const auto& aggregate) { return aggregate.distinct; });
+  // Match the single-driver, no-spill mode used to verify distinct aggregates.
+  const int32_t maxDrivers = hasDistinctAggregate ? 1 : 2;
+  const bool testWithSpilling = !hasDistinctAggregate;
+
+  auto resultOrError = execute(plan, {}, false, false, maxDrivers);
   if (resultOrError.exceptionPtr) {
     ++stats_.numFailed;
   }
@@ -1094,7 +1102,13 @@ void AggregationFuzzer::verifyAggregation(
       plan, resultOrError, customVerification, customVerifiers);
 
   // Test all plans.
-  testPlans(plans, customVerification, customVerifiers, resultOrError);
+  testPlans(
+      plans,
+      customVerification,
+      customVerifiers,
+      resultOrError,
+      maxDrivers,
+      testWithSpilling);
   if (!initializedVerifiers.empty()) {
     ++stats_.numCustomVerified;
   }

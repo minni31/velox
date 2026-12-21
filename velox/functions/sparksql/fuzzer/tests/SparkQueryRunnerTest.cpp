@@ -169,6 +169,47 @@ TEST_F(SparkQueryRunnerTest, replayCollectList) {
       "1 extra rows, 1 missing rows");
 }
 
+TEST_F(SparkQueryRunnerTest, replayDistinctAggregation) {
+  auto input = makeRowVector(
+      {"g", "v"},
+      {
+          makeFlatVector<int64_t>({1, 1}),
+          makeFlatVector<int64_t>({1, 2}),
+      });
+  auto plan = exec::test::PlanBuilder(pool())
+                  .values({input}, true)
+                  .singleAggregation({"g"}, {"count(distinct v) as c"})
+                  .planNode();
+  const auto path = common::testutil::TempFilePath::create();
+  saveStringToFile(
+      folly::toJson(
+          folly::dynamic::array(
+              folly::dynamic::object("plan", plan->serialize()))),
+      path->getPath().c_str());
+
+  auto aggregatePool = rootPool_->addAggregateChild("replayDistinct");
+  exec::test::AggregationFuzzerOptions options;
+  options.customVerificationFunctions.emplace(
+      "count", exec::test::TransformResultVerifier::create("{}"));
+  SCOPE_EXIT {
+    connector::ConnectorRegistry::global().erase(exec::test::kHiveConnectorId);
+  };
+  exec::test::aggregateFuzzer(
+      {{"count", exec::getAggregateFunctionSignatures().at("count")}},
+      0,
+      options,
+      {},
+      path->getPath(),
+      std::make_unique<ReplayReferenceQueryRunner>(
+          aggregatePool.get(),
+          makeRowVector(
+              {"g", "c"},
+              {
+                  makeFlatVector<int64_t>({1}),
+                  makeFlatVector<int64_t>({2}),
+              })));
+}
+
 // This test requires a Spark coordinator running at localhost, so disable it
 // by default.
 TEST_F(SparkQueryRunnerTest, DISABLED_basic) {
