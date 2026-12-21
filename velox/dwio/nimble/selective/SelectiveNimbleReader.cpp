@@ -145,11 +145,10 @@ makeIntegerColumnStatistics(
 
 // Adapts V2's typed bounds to the statistics objects used by Velox filters.
 std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
-    const index::StreamIndex& streamIndex,
-    uint32_t chunkIndex,
+    const std::optional<std::pair<ChunkStatValue, ChunkStatValue>>& bounds,
+    std::optional<uint32_t> nullCount,
     uint32_t numChunkRows,
     TypeKind typeKind) {
-  const auto nullCount = streamIndex.chunkNullCount(chunkIndex);
   if (nullCount.has_value()) {
     NIMBLE_CHECK_FILE_LE(
         *nullCount, numChunkRows, "Chunk null count exceeds its row count.");
@@ -159,7 +158,6 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
       : std::nullopt;
   const std::optional<bool> hasNull =
       nullCount.has_value() ? std::make_optional(*nullCount > 0) : std::nullopt;
-  const auto bounds = streamIndex.chunkBounds(chunkIndex);
 
   switch (typeKind) {
     case TypeKind::TINYINT:
@@ -278,8 +276,9 @@ std::unique_ptr<dwio::common::ColumnStatistics> toColumnStatistics(
   NIMBLE_UNREACHABLE("Unhandled TypeKind in toColumnStatistics.");
 }
 
-// Collects ranges that a filter proves cannot contain matching rows.
-void filterStreamByChunkStats(
+// Collects ranges that a filter proves cannot contain matching rows. Returns
+// the number of chunks whose bounds were read.
+uint64_t filterStreamByChunkStats(
     const index::StreamIndex& streamIndex,
     const common::Filter* filter,
     const TypePtr& columnType,
@@ -289,7 +288,7 @@ void filterStreamByChunkStats(
   if (numStreamRows < numStripeRows) {
     // Top-level nulls may compact child streams. Their row coordinates cannot
     // be mapped to stripe rows without decoding the root null stream.
-    return;
+    return 0;
   }
   NIMBLE_CHECK_FILE_EQ(
       numStreamRows, numStripeRows, "Chunk rows exceed the stripe row count.");
@@ -304,7 +303,10 @@ void filterStreamByChunkStats(
     NIMBLE_CHECK_FILE_GT(
         endRow, startRow, "Chunk rows must be strictly increasing.");
     auto stats = toColumnStatistics(
-        streamIndex, chunkIndex, endRow - startRow, columnType->kind());
+        streamIndex.chunkBounds(chunkIndex),
+        streamIndex.chunkNullCount(chunkIndex),
+        endRow - startRow,
+        columnType->kind());
     if (stats != nullptr &&
         !common::testFilter(
             filter, stats.get(), endRow - startRow, columnType)) {
@@ -312,6 +314,7 @@ void filterStreamByChunkStats(
     }
     startRow = endRow;
   }
+  return endChunk - startChunk;
 }
 
 // Merges overlapping ranges from independently filtered columns.
@@ -351,7 +354,9 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
   SelectiveNimbleRowReader(
       const std::shared_ptr<ReaderBase>& readerBase,
       const dwio::common::RowReaderOptions& options)
-      : lazyIoColumns_{computeLazyIoColumns(options)},
+      : lazyIoColumns_{computeLazyIoColumns(
+            options,
+            readerBase->scanSpec().get())},
         readerBase_{readerBase},
         options_{options},
         encodingFactory_(
@@ -472,7 +477,8 @@ class SelectiveNimbleRowReader : public dwio::common::RowReader {
   // spec and remaining filter columns. Returns a const set used for the
   // lifetime of this reader.
   static folly::F14FastSet<std::string> computeLazyIoColumns(
-      const dwio::common::RowReaderOptions& options);
+      const dwio::common::RowReaderOptions& options,
+      velox::common::ScanSpec* scanSpec);
 
   // Precomputed set of top-level column names that should use lazy I/O.
   // Const after construction — computed once per split.
@@ -658,7 +664,7 @@ void SelectiveNimbleRowReader::computeSkipRowRanges() {
       streams_.stripeIndex(),
       currentStripe_,
       "Chunk statistics must come from the current stripe.");
-  auto* scanSpec = options_.scanSpec().get();
+  auto* scanSpec = readerBase_->scanSpec().get();
   if (scanSpec == nullptr) {
     return;
   }
@@ -764,7 +770,7 @@ void SelectiveNimbleRowReader::computeStatsBasedRowSize() const {
     return;
   }
   auto totalLogicalSize =
-      sumProjectedLogicalSize(*readerBase_, *options_.scanSpec());
+      sumProjectedLogicalSize(*readerBase_, *readerBase_->scanSpec());
   auto totalRows = readerBase_->tablet().tabletRowCount();
   if (totalRows > 0) {
     statsBasedRowSize_ = std::max<size_t>(1, totalLogicalSize / totalRows);
@@ -834,12 +840,12 @@ void SelectiveNimbleRowReader::initReadRange() {
 // filter, and is projected in the output. Returns empty set when lazy I/O is
 // disabled.
 folly::F14FastSet<std::string> SelectiveNimbleRowReader::computeLazyIoColumns(
-    const dwio::common::RowReaderOptions& options) {
+    const dwio::common::RowReaderOptions& options,
+    velox::common::ScanSpec* scanSpec) {
   folly::F14FastSet<std::string> lazyIoColumns;
   if (!options.lazyColumnIo()) {
     return lazyIoColumns;
   }
-  auto* scanSpec = options.scanSpec().get();
   VELOX_CHECK_NOT_NULL(scanSpec);
   const auto& remainingFilterColumns = options.remainingFilterColumns();
   const auto stableChildren = scanSpec->stableChildren();
@@ -885,7 +891,7 @@ void SelectiveNimbleRowReader::loadCurrentStripe() {
                                : readerBase_->fileSchema(),
       readerBase_->fileSchemaWithId(),
       params,
-      *options_.scanSpec(),
+      *readerBase_->scanSpec(),
       true);
   rowSizeTracker_->finalizeProjection();
   columnReader_->setIsTopLevel();
@@ -955,7 +961,7 @@ void SelectiveNimbleRowReader::initIndexBounds() {
       indexColumns,
       sortOrders,
       readerBase_->fileSchema(),
-      *options_.scanSpec(),
+      *readerBase_->scanSpec(),
       readerBase_->pool());
 
   if (!result.has_value()) {
@@ -963,7 +969,7 @@ void SelectiveNimbleRowReader::initIndexBounds() {
   }
 
   filtersToRestore_ = std::move(result->removedFilters);
-  options_.scanSpec()->resetCachedValues(/*doReorder=*/false);
+  readerBase_->scanSpec()->resetCachedValues(/*doReorder=*/false);
 
   clusterIndex_ = clusterIndex;
 
@@ -1054,13 +1060,13 @@ void SelectiveNimbleRowReader::restoreFilters() {
       filtersToRestore_.empty() || clusterIndex_ != nullptr,
       "filtersToRestore_ should only be set when index bounds are used");
   for (auto& [columnName, filter] : filtersToRestore_) {
-    auto* childSpec = options_.scanSpec()->childByName(columnName);
+    auto* childSpec = readerBase_->scanSpec()->childByName(columnName);
     if (childSpec != nullptr) {
       childSpec->setFilter(std::move(filter));
     }
   }
   filtersToRestore_.clear();
-  options_.scanSpec()->resetCachedValues(/*doReorder=*/false);
+  readerBase_->scanSpec()->resetCachedValues(/*doReorder=*/false);
 }
 
 void SelectiveNimbleRowReader::setAtEnd() {
@@ -1110,14 +1116,10 @@ class SelectiveNimbleReader : public dwio::common::Reader {
   SelectiveNimbleReader(
       std::unique_ptr<dwio::common::BufferedInput> input,
       const dwio::common::ReaderOptions& options)
-      : SelectiveNimbleReader(
-            ReaderBase::create(std::move(input), options),
-            options) {}
+      : SelectiveNimbleReader(ReaderBase::create(std::move(input), options)) {}
 
-  SelectiveNimbleReader(
-      std::shared_ptr<ReaderBase> readerBase,
-      const dwio::common::ReaderOptions& options)
-      : readerBase_(std::move(readerBase)), options_(options) {
+  explicit SelectiveNimbleReader(std::shared_ptr<ReaderBase> readerBase)
+      : readerBase_(std::move(readerBase)) {
     NIMBLE_USER_CHECK_NOT_NULL(readerBase_, "readerBase must not be null");
     detail::initHook();
   }
@@ -1143,7 +1145,6 @@ class SelectiveNimbleReader : public dwio::common::Reader {
       const dwio::common::RowReaderOptions& options) const;
 
   const std::shared_ptr<ReaderBase> readerBase_;
-  const dwio::common::ReaderOptions options_;
 };
 
 std::optional<uint64_t> SelectiveNimbleReader::numberOfRows() const {
@@ -1198,7 +1199,7 @@ void SelectiveNimbleReader::validateOmittedKeyColumnStorageAccess(
 
   const auto outputType = options.requestedType() ? options.requestedType()
                                                   : readerBase_->fileSchema();
-  const auto* scanSpec = options.scanSpec().get();
+  const auto* scanSpec = readerBase_->scanSpec().get();
   for (const auto& column :
        properties.clusterIndexKeyColumnsWithOmittedStorage()) {
     NIMBLE_USER_CHECK(
@@ -1230,15 +1231,13 @@ SelectiveNimbleReaderFactory::createReader(
   const auto cachedTablet = tabletReaderCache_->get(
       input->getReadFile(), TabletReader::configureOptions(options));
   return std::make_unique<SelectiveNimbleReader>(
-      ReaderBase::create(std::move(input), cachedTablet, options), options);
+      ReaderBase::create(std::move(input), cachedTablet, options));
 }
 
 std::unique_ptr<dwio::common::Reader>
 SelectiveNimbleReaderFactory::createReader(
-    std::shared_ptr<ReaderBase> readerBase,
-    const dwio::common::ReaderOptions& options) {
-  return std::make_unique<SelectiveNimbleReader>(
-      std::move(readerBase), options);
+    std::shared_ptr<ReaderBase> readerBase) {
+  return std::make_unique<SelectiveNimbleReader>(std::move(readerBase));
 }
 
 } // namespace facebook::nimble
