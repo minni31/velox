@@ -26,10 +26,14 @@ namespace facebook::velox::functions::sparksql {
 /// - The letters A, B, n, N and p.
 /// - The letters E, F, q and Q when 'isParsing' is true.
 /// - Five or more consecutive G, M, L, E, Q or q, or seven or more y.
-/// - Letters that java.time.format.DateTimeFormatter does not recognize, such
-///   as C.
+/// - The letters that java.time.format.DateTimeFormatter does not recognize:
+///   b, C, f, i, I, j, J, l, o, P, r, R, t, T and U.
+/// - More consecutive letters than java.time accepts: three or more d, h, H,
+///   k, K, m or s, four or more D, two or more a, five or more z, six or more
+///   Z, or ten or more S.
 /// - The reserved characters #, { and }.
-/// - A ']' that does not close an optional section opened by '['.
+/// - '[' and ']'. Velox does not support optional sections, and Spark rejects
+///   a ']' that does not close one.
 void validateDateTimePattern(std::string_view pattern, bool isParsing);
 
 } // namespace facebook::velox::functions::sparksql
