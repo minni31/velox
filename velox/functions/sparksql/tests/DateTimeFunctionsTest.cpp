@@ -1107,6 +1107,9 @@ TEST_F(DateTimeFunctionsTest, getTimestamp) {
       "Datetime pattern contains reserved character: #");
   EXPECT_EQ(getTimestamp(std::nullopt, "yyyy#"), std::nullopt);
   VELOX_ASSERT_USER_THROW(
+      getTimestamp("2020-01-002", "yyyy-MM-ddd"),
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW(
       getTimestamp("2020", "YYYY"),
       "Week-based datetime pattern letter is not supported: Y");
   VELOX_ASSERT_USER_THROW(
@@ -1397,6 +1400,9 @@ TEST_F(DateTimeFunctionsTest, fromUnixtime) {
   VELOX_ASSERT_USER_THROW(
       fromUnixTime(0, "yyyy]"),
       "Datetime pattern contains ']' without previous '['");
+  VELOX_ASSERT_USER_THROW(
+      fromUnixTime(0, "yyyy[-MM]"),
+      "Optional sections in datetime patterns are not supported");
   VELOX_ASSERT_USER_THROW(
       fromUnixTime(0, "YYYY"),
       "Week-based datetime pattern letter is not supported: Y");
@@ -2570,6 +2576,12 @@ TEST_F(DateTimeFunctionsTest, dateFormat) {
   VELOX_ASSERT_USER_THROW(
       dateFormat(parseTimestamp("2020-01-01"), "yyyy}"),
       "Datetime pattern contains reserved character: }");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-02"), "ddd"),
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW(
+      dateFormat(parseTimestamp("2020-01-02 13:04:05"), "aa"),
+      "Too many letters in datetime pattern: aa");
 
   // Check Simple tests.
   EXPECT_EQ("AD", dateFormat(parseTimestamp("1970-01-01"), "G"));

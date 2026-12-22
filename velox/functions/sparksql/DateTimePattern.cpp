@@ -17,8 +17,10 @@
 #include "velox/functions/sparksql/DateTimePattern.h"
 
 #include <array>
+#include <optional>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 
 namespace facebook::velox::functions::sparksql {
 namespace {
@@ -93,25 +95,78 @@ void validateLetters(std::string_view text, bool isParsing) {
   }
 }
 
+// Returns the most consecutive 'letter's that
+// java.time.format.DateTimeFormatterBuilder accepts, for the letters whose
+// count it limits and Velox supports. Other letters are either unlimited or
+// rejected elsewhere.
+std::optional<size_t> maxLetterCount(char letter) {
+  switch (letter) {
+    case 'd':
+    case 'h':
+    case 'H':
+    case 'k':
+    case 'K':
+    case 'm':
+    case 's':
+      return 2;
+    case 'D':
+      return 3;
+    case 'a':
+      return 1;
+    case 'z':
+      return 4;
+    case 'Z':
+      return 5;
+    case 'S':
+      return 9;
+    default:
+      return std::nullopt;
+  }
+}
+
 // Applies the checks of java.time.format.DateTimeFormatterBuilder, which Spark
-// uses to build the formatter, to one unquoted section. 'optionalDepth' is the
-// number of optional sections ('[') open before 'text'.
-void validateFormatterSyntax(std::string_view text, int32_t& optionalDepth) {
-  for (const auto c : text) {
-    if (isAsciiLetter(c) && !contains(kRecognizedLetters, c)) {
-      VELOX_USER_FAIL("Unrecognized datetime pattern letter: {}", c);
+// uses to build the formatter, to one unquoted section, from left to right as
+// java.time does. Also rejects '[', since Velox does not support optional
+// sections.
+void validateFormatterSyntax(std::string_view text) {
+  size_t i{0};
+  while (i < text.size()) {
+    const auto c = text[i];
+    if (isAsciiLetter(c)) {
+      if (!contains(kRecognizedLetters, c)) {
+        SPARK_USER_FAIL(
+            kInvalidDatetimePatternWithSuggestion,
+            "Unrecognized datetime pattern letter: {}",
+            c);
+      }
+      const auto letters = text.substr(i, text.find_first_not_of(c, i) - i);
+      const auto maxCount = maxLetterCount(c);
+      if (maxCount.has_value() && letters.size() > maxCount.value()) {
+        SPARK_USER_FAIL(
+            kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+            "Too many letters in datetime pattern: {}",
+            letters);
+      }
+      i += letters.size();
+      continue;
     }
     if (contains(kReservedCharacters, c)) {
-      VELOX_USER_FAIL("Datetime pattern contains reserved character: {}", c);
+      SPARK_USER_FAIL(
+          kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+          "Datetime pattern contains reserved character: {}",
+          c);
     }
     if (c == '[') {
-      ++optionalDepth;
-    } else if (c == ']') {
-      if (optionalDepth == 0) {
-        VELOX_USER_FAIL("Datetime pattern contains ']' without previous '['");
-      }
-      --optionalDepth;
+      VELOX_USER_FAIL(
+          "Optional sections in datetime patterns are not supported");
     }
+    // An unquoted '[' fails above, so no optional section is ever open here.
+    if (c == ']') {
+      SPARK_USER_FAIL(
+          kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+          "Datetime pattern contains ']' without previous '['");
+    }
+    ++i;
   }
 }
 
@@ -123,10 +178,7 @@ void validateDateTimePattern(std::string_view pattern, bool isParsing) {
   });
   // Spark applies its letter checks before it builds the java.time formatter,
   // which then rejects the pattern if the syntax is invalid.
-  int32_t optionalDepth{0};
-  forEachUnquotedSection(pattern, [&](std::string_view text) {
-    validateFormatterSyntax(text, optionalDepth);
-  });
+  forEachUnquotedSection(pattern, validateFormatterSyntax);
 }
 
 } // namespace facebook::velox::functions::sparksql

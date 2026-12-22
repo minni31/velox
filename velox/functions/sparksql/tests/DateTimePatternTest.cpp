@@ -17,12 +17,14 @@
 #include "velox/functions/sparksql/DateTimePattern.h"
 
 #include <gtest/gtest.h>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 
 namespace facebook::velox::functions::sparksql {
 namespace {
@@ -92,6 +94,53 @@ TEST(DateTimePatternTest, tooManyLetters) {
   validateDateTimePattern("yyyyyy-MM-dd", /*isParsing=*/true);
 }
 
+TEST(DateTimePatternTest, letterCounts) {
+  for (const auto& [letter, maxCount] : std::vector<std::pair<char, size_t>>{
+           {'d', 2},
+           {'h', 2},
+           {'H', 2},
+           {'k', 2},
+           {'K', 2},
+           {'m', 2},
+           {'s', 2},
+           {'D', 3},
+           {'a', 1},
+           {'z', 4},
+           {'Z', 5},
+           {'S', 9},
+       }) {
+    const std::string allowed(maxCount, letter);
+    const std::string tooMany(maxCount + 1, letter);
+    SCOPED_TRACE(tooMany);
+    for (const auto isParsing : {true, false}) {
+      validateDateTimePattern(allowed, isParsing);
+      VELOX_ASSERT_USER_THROW_CODE(
+          validateDateTimePattern(tooMany, isParsing),
+          spark_error_code::
+              kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+          fmt::format("Too many letters in datetime pattern: {}", tooMany));
+    }
+  }
+
+  VELOX_ASSERT_USER_THROW_CODE(
+      validateDateTimePattern("yyyy-MM-ddd", /*isParsing=*/true),
+      spark_error_code::
+          kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+      "Too many letters in datetime pattern: ddd");
+
+  // A quote splits a run of letters.
+  validateDateTimePattern("dd''d", /*isParsing=*/false);
+  validateDateTimePattern("dd'd'd", /*isParsing=*/false);
+
+  // java.time checks the pattern from left to right.
+  VELOX_ASSERT_USER_THROW(
+      validateDateTimePattern("ddd#", /*isParsing=*/false),
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW(
+      validateDateTimePattern("#ddd", /*isParsing=*/false),
+      "Datetime pattern contains reserved character: #");
+}
+
 TEST(DateTimePatternTest, quotedText) {
   for (const auto isParsing : {true, false}) {
     SCOPED_TRACE(isParsing);
@@ -115,10 +164,16 @@ TEST(DateTimePatternTest, reservedCharacters) {
     SCOPED_TRACE(pattern);
     const auto message = fmt::format(
         "Datetime pattern contains reserved character: {}", character);
-    VELOX_ASSERT_USER_THROW(
-        validateDateTimePattern(pattern, /*isParsing=*/true), message);
-    VELOX_ASSERT_USER_THROW(
-        validateDateTimePattern(pattern, /*isParsing=*/false), message);
+    VELOX_ASSERT_USER_THROW_CODE(
+        validateDateTimePattern(pattern, /*isParsing=*/true),
+        spark_error_code::
+            kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+        message);
+    VELOX_ASSERT_USER_THROW_CODE(
+        validateDateTimePattern(pattern, /*isParsing=*/false),
+        spark_error_code::
+            kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+        message);
     validateDateTimePattern(
         fmt::format("yyyy'{}'", character), /*isParsing=*/true);
   }
@@ -130,32 +185,54 @@ TEST(DateTimePatternTest, reservedCharacters) {
 }
 
 TEST(DateTimePatternTest, optionalSections) {
-  for (const auto* pattern :
-       {"[yyyy]", "yyyy[-MM]", "[yyyy[-MM]]", "[yyyy", "yyyy']'"}) {
-    SCOPED_TRACE(pattern);
-    validateDateTimePattern(pattern, /*isParsing=*/true);
-  }
-
-  // A quoted '[' does not open a section.
-  for (const auto* pattern : {"yyyy]", "[yyyy]]", "'['yyyy]"}) {
+  for (const auto* pattern : {"[yyyy]", "yyyy[-MM]", "[yyyy", "yyyy''["}) {
     SCOPED_TRACE(pattern);
     VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/true),
+        "Optional sections in datetime patterns are not supported");
+  }
+
+  for (const auto* pattern : {"yyyy]", "'['yyyy]", "yyyy][MM"}) {
+    SCOPED_TRACE(pattern);
+    VELOX_ASSERT_USER_THROW_CODE(
         validateDateTimePattern(pattern, /*isParsing=*/false),
+        spark_error_code::
+            kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
         "Datetime pattern contains ']' without previous '['");
   }
+
+  validateDateTimePattern("yyyy'['MM']'", /*isParsing=*/true);
 }
 
 TEST(DateTimePatternTest, unrecognizedLetters) {
   for (const auto letter :
-       {'b', 'C', 'f', 'i', 'I', 'j', 'J', 'l', 'o', 'P', 'r', 'R', 't', 'T'}) {
+       {'b',
+        'C',
+        'f',
+        'i',
+        'I',
+        'j',
+        'J',
+        'l',
+        'o',
+        'P',
+        'r',
+        'R',
+        't',
+        'T',
+        'U'}) {
     const auto pattern = fmt::format("yyyy {}", letter);
     SCOPED_TRACE(pattern);
     const auto message =
         fmt::format("Unrecognized datetime pattern letter: {}", letter);
-    VELOX_ASSERT_USER_THROW(
-        validateDateTimePattern(pattern, /*isParsing=*/true), message);
-    VELOX_ASSERT_USER_THROW(
-        validateDateTimePattern(pattern, /*isParsing=*/false), message);
+    VELOX_ASSERT_USER_THROW_CODE(
+        validateDateTimePattern(pattern, /*isParsing=*/true),
+        spark_error_code::kInvalidDatetimePatternWithSuggestion,
+        message);
+    VELOX_ASSERT_USER_THROW_CODE(
+        validateDateTimePattern(pattern, /*isParsing=*/false),
+        spark_error_code::kInvalidDatetimePatternWithSuggestion,
+        message);
     validateDateTimePattern(
         fmt::format("yyyy '{}'", letter), /*isParsing=*/false);
   }
