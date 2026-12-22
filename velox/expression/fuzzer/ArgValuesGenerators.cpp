@@ -743,6 +743,32 @@ std::vector<core::TypedExprPtr> InverseFCdfArgValuesGenerator::generate(
   return inputExpressions;
 }
 
+std::vector<core::TypedExprPtr> RoundArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& /*state*/) {
+  VELOX_CHECK_GE(signature.args.size(), 1);
+  VELOX_CHECK_LE(signature.args.size(), 2);
+  std::vector<core::TypedExprPtr> inputExpressions(
+      signature.args.size(), nullptr);
+  if (signature.args.size() == 1) {
+    return inputExpressions;
+  }
+  VELOX_CHECK_EQ(signature.args[1]->kind(), TypeKind::INTEGER);
+
+  // Draw the bound of the scale from the powers of ten up to 1,000. A single
+  // uniform range would rarely produce the small scales that real queries use.
+  const auto maxScale =
+      static_cast<int32_t>(std::pow(10, rand<int32_t>(rng, 0, 3)));
+  const auto scale = coinToss(rng, options.nullRatio)
+      ? variant::null(TypeKind::INTEGER)
+      : variant(rand<int32_t>(rng, -maxScale, maxScale));
+  inputExpressions[1] =
+      std::make_shared<core::ConstantTypedExpr>(INTEGER(), scale);
+  return inputExpressions;
+}
+
 std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
     const CallableSignature& signature,
     const VectorFuzzer::Options& options,

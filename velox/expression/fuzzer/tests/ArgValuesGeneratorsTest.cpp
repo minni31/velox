@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 
 #include "velox/core/Expressions.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
@@ -70,6 +71,62 @@ TEST(ArgValuesGeneratorsTest, inverseFCdf) {
       EXPECT_LE(probability, 1);
     }
   }
+}
+
+TEST(ArgValuesGeneratorsTest, round) {
+  VectorFuzzer::Options options;
+  options.nullRatio = 0;
+
+  FuzzerGenerator rng{0};
+  ExpressionFuzzerState state{rng, 5};
+  RoundArgValuesGenerator generator;
+
+  {
+    const CallableSignature signature{
+        .name = "round",
+        .args = {DOUBLE()},
+        .returnType = DOUBLE(),
+        .constantArgs = {false},
+    };
+    state.reset();
+    const auto inputs = generator.generate(signature, options, rng, state);
+    ASSERT_EQ(inputs.size(), 1);
+    EXPECT_EQ(inputs[0], nullptr);
+    EXPECT_TRUE(state.inputRowNames_.empty());
+  }
+
+  const CallableSignature signature{
+      .name = "round",
+      .args = {DOUBLE(), INTEGER()},
+      .returnType = DOUBLE(),
+      .constantArgs = {false, false},
+  };
+  int32_t minScale = std::numeric_limits<int32_t>::max();
+  int32_t maxScale = std::numeric_limits<int32_t>::min();
+  for (auto i = 0; i < 1'000; ++i) {
+    state.reset();
+    const auto inputs = generator.generate(signature, options, rng, state);
+
+    // Spark requires a literal scale. The number stays null so the fuzzer
+    // generates it as usual.
+    ASSERT_EQ(inputs.size(), 2);
+    EXPECT_EQ(inputs[0], nullptr);
+    EXPECT_TRUE(state.inputRowNames_.empty());
+    const auto constant =
+        std::dynamic_pointer_cast<const core::ConstantTypedExpr>(inputs[1]);
+    ASSERT_NE(constant, nullptr);
+    ASSERT_EQ(constant->type()->kind(), TypeKind::INTEGER);
+    const auto scale = constant->value().value<int32_t>();
+    EXPECT_GE(scale, -1'000);
+    EXPECT_LE(scale, 1'000);
+    minScale = std::min(minScale, scale);
+    maxScale = std::max(maxScale, scale);
+  }
+
+  // Covers coarse negative scales and positive scales beyond the 308 decimal
+  // digits that 10^scale can represent as a DOUBLE.
+  EXPECT_LT(minScale, -308);
+  EXPECT_GT(maxScale, 308);
 }
 
 TEST(ArgValuesGeneratorsTest, levenshtein) {
