@@ -129,6 +129,9 @@ std::vector<MapEntry> mapEntries(const ValueRef& map) {
 
 ValueRef rowField(const ValueRef& row, column_index_t field) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
+  if (field >= base->childrenSize()) {
+    return {};
+  }
   return {base->childAt(field).get(), row.vector->wrappedIndex(row.index)};
 }
 
@@ -136,10 +139,11 @@ std::vector<ValueRef> rowFields(const ValueRef& row) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
   const auto index = row.vector->wrappedIndex(row.index);
   std::vector<ValueRef> fields;
-  fields.reserve(base->childrenSize());
+  fields.reserve(base->type()->size());
   for (const auto& child : base->children()) {
     fields.push_back({child.get(), index});
   }
+  fields.resize(base->type()->size());
   return fields;
 }
 
@@ -231,9 +235,11 @@ void writeArray(
   const auto offset = outputElements->size();
   const auto size = static_cast<vector_size_t>(elements.size());
   outputElements->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(elements[i], offset + i, *outputElements);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return elements[i]; },
+      offset,
+      *outputElements);
   array->setOffsetAndSize(row, offset, size);
   array->setNull(row, false);
 }
@@ -249,10 +255,16 @@ void writeMap(
   const auto size = static_cast<vector_size_t>(entries.size());
   keys->resize(offset + size);
   values->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(entries[i].key, offset + i, *keys);
-    copyValue(entries[i].value, offset + i, *values);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].key; },
+      offset,
+      *keys);
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].value; },
+      offset,
+      *values);
   map->setOffsetAndSize(row, offset, size);
   map->setNull(row, false);
 }

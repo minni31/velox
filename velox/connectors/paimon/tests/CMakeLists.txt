@@ -33,6 +33,26 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_insert_table_handle_test PaimonInsertTableHandleTest.cpp)
+  add_test(velox_paimon_insert_table_handle_test velox_paimon_insert_table_handle_test)
+  target_link_libraries(
+    velox_paimon_insert_table_handle_test
+    velox_paimon_insert_table_handle
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_table_options_test PaimonTableOptionsTest.cpp)
+  add_test(velox_paimon_table_options_test velox_paimon_table_options_test)
+  target_link_libraries(
+    velox_paimon_table_options_test
+    velox_paimon_table_options
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_table_handle_test PaimonTableHandleTest.cpp)
   add_test(velox_paimon_table_handle_test velox_paimon_table_handle_test)
   target_link_libraries(
@@ -226,6 +246,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_binary_row_test
     velox_paimon_binary_row
     velox_dwio_common_test_utils
+    velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
     fmt::fmt
@@ -245,6 +266,43 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_dwio_common_test_utils
     GTest::gtest
     GTest::gtest_main
+  )
+
+  add_executable(
+    velox_paimon_partition_computer_test
+    PaimonPartitionComputerTest.cpp
+    PaimonPartitionPathTest.cpp
+  )
+  add_test(
+    NAME velox_paimon_partition_computer_test
+    COMMAND velox_paimon_partition_computer_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_partition_computer_test
+    velox_paimon_partition_computer
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    fmt::fmt
+  )
+
+  add_executable(velox_paimon_special_fields_test PaimonSpecialFieldsTest.cpp)
+  add_test(
+    NAME velox_paimon_special_fields_test
+    COMMAND velox_paimon_special_fields_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_special_fields_test
+    velox_paimon_special_fields
+    velox_dwio_common_test_utils
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
   )
 
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)
