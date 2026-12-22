@@ -2190,7 +2190,8 @@ TEST_P(ParameterizedExprTest, caseSubjectErrorWithEqualResults) {
   check(equalResults, input->childAt(0));
   check(fmt::format("try({})", equalResults), input->childAt(0));
   check(
-      "case 1 / 0 when 5 then cast(null as bigint) when 6 then null end",
+      "case 1 / 0 when 5 then cast(null as bigint) "
+      "when 6 then cast(null as bigint) end",
       BaseVector::createNullConstant(BIGINT(), input->size(), pool()));
 
   const auto differentResults =
