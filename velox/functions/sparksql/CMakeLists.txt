@@ -35,7 +35,6 @@ add_subdirectory(coercion)
 add_subdirectory(specialforms)
 velox_add_library(
   velox_functions_spark_impl
-  Arithmetic.cpp
   ArrayGetFunction.cpp
   ArraySort.cpp
   AssertNotNull.cpp

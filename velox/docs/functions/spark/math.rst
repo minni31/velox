@@ -492,28 +492,19 @@ Mathematical Functions
     ``spark.ansi_enabled`` is true; otherwise the result wraps to the input
     type's two's-complement representation.
 
-    Floating-point inputs use HALF_UP rounding of the decimal representation
-    produced by Java 11/17 ``Double.toString`` (after widening REAL to DOUBLE).
-    The rounded decimal is converted directly to the input type, equivalent to
-    calling ``floatValue()`` for REAL or ``doubleValue()`` for DOUBLE on
-    ``BigDecimal.valueOf(x).setScale(d, HALF_UP)``.
-    For example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.58``, and
-    ``round(cast(2.5e23 as DOUBLE), -23)`` returns ``3e23``.
+    Floating-point inputs are rounded with native binary arithmetic in DOUBLE
+    working precision; REAL inputs are widened to DOUBLE and the result is
+    narrowed back. Positive ``d`` multiplies by ``10^d``, rounds, and divides.
+    Negative ``d`` divides by ``10^(-d)``, rounds, and multiplies back. Inputs
+    whose spacing exceeds ``10^(-d)`` are returned unchanged. Results can differ
+    from Spark, which rounds Java's decimal representation of the input. For
+    example, ``round(cast(0.575 as DOUBLE), 2)`` returns ``0.57`` in Velox and
+    ``0.58`` in Spark.
 
     Floating-point zero results are positive zero. NaN and infinity are returned
-    unchanged. Negative ``d`` rounds to a multiple of ``10^(-d)``; the result
-    can be infinite if the rounded value exceeds the input type's range.
-    Finite floating-point inputs return zero for ``d < -308``.
-
-    For ``d > 308``, REAL inputs are unchanged. Very small DOUBLE values can
-    still change: ``round(cast(1.26e-310 as DOUBLE), 311)`` returns ``1.3e-310``,
-    and ``round(cast(4.9e-324 as DOUBLE), 323)`` returns zero. DOUBLE inputs
-    are unchanged for ``d >= 324``.
-
-    Results can differ from Spark running on newer JDKs whose decimal formatting
-    changed. For example, ``round(cast(5e22 as DOUBLE), -23)`` returns zero using
-    Java 11/17's ``4.9999999999999996E22`` representation, while Spark on Java 21
-    returns ``1e23`` using ``5.0E22``.
+    unchanged. The result can be infinite if the rounded value exceeds the
+    input type's range. Finite floating-point inputs return zero for
+    ``d < -308`` and are returned unchanged for ``d > 308``.
 
     Integral inputs accept every INTEGER scale, including a scale column.
     Column scales are a native extension: Spark 4.1 requires a foldable scale
@@ -523,7 +514,9 @@ Mathematical Functions
     input ``25`` and scale ``-2147483648``, Velox returns zero whereas Spark's
     interpreted and generated evaluators throw. At scale ``2147483647``, Velox
     and Spark's generated evaluator return ``25``, but Spark's interpreted
-    evaluator throws. Velox does not reproduce JVM BigDecimal/BigInteger
+    evaluator throws. For DOUBLE input ``1.25``, Velox returns ``0.0`` at
+    scale ``-2147483648`` and ``1.25`` at scale ``2147483647``, whereas Spark
+    throws at both scales. Velox does not reproduce JVM BigDecimal/BigInteger
     scale and resource limits.
 
 .. spark:function:: sec(x) -> double

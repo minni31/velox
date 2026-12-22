@@ -87,6 +87,10 @@ int main(int argc, char** argv) {
     } else {
       addWorkload(
           "wide_scale", [](auto row) { return 1.26e-24 * (row + 1); }, {24});
+      addWorkload(
+          "epoch_seconds",
+          [](auto row) { return 1'700'000'000.0 + (row + 1) * 0.000'731; },
+          {5, 6});
     }
     addWorkload("negative_scale", [](auto row) { return T{25} + row; }, {-1});
     addWorkload(

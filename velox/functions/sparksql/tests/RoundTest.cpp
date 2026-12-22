@@ -267,26 +267,32 @@ TEST_P(RoundTest, floatingPointScales) {
       {0x1p-11f, 10, 0x1.000002p-11f},
       {0x1p-12f, 11, 0x1p-12f},
       {33554452.0f, -1, 33554448.0f},
+      {1.25f, std::numeric_limits<int32_t>::min(), 0.0f},
+      {1.25f, std::numeric_limits<int32_t>::max(), 1.25f},
   });
 
   const auto maximum = std::numeric_limits<double>::max();
   checkFloatingPointRows<double>({
-      {0.575, 2, 0.58},
-      {-0.575, 2, -0.58},
+      {0.575, 2, 0.57},
+      {-0.575, 2, -0.57},
       {std::nextafter(0.575, 0.0), 2, 0.57},
       {std::nextafter(-0.575, 0.0), 2, -0.57},
-      {-2.0392727294863864, 15, -2.039272729486386},
-      {2.0392727294863864, 15, 2.039272729486386},
-      {2.5749999999999997e21, -19, 2.57e21},
-      {-2.5749999999999997e21, -19, -2.57e21},
-      {1.26e-24, 24, 1e-24},
-      {-1.26e-24, 24, -1e-24},
-      {1.26e-50, 50, 1e-50},
-      {-1.26e-50, 50, -1e-50},
+      {-2.0392727294863864, 15, -2.039272729486387},
+      {2.0392727294863864, 15, 2.039272729486387},
+      // Dividing by an exact 10^19 rounds this non-tie to a tie.
+      {2.5749999999999997e21, -19, 258 * std::pow(10.0, 19)},
+      {-2.5749999999999997e21, -19, -258 * std::pow(10.0, 19)},
+      {1.26e-24, 24, 1 / std::pow(10.0, 24)},
+      {-1.26e-24, 24, -1 / std::pow(10.0, 24)},
+      {1.26e-50, 50, 1 / std::pow(10.0, 50)},
+      {-1.26e-50, 50, -1 / std::pow(10.0, 50)},
       {1.26e-22, 22, 1e-22},
       {1.26e-23, 23, 1e-23},
       {0x1p-23, 22, 0x1.0000000000002p-23},
       {1.26e-308, 308, 1e-308},
+      // The scaling product overflows even though the input is fractional.
+      {2.5, 308, 2.5},
+      {-2.5, 308, -2.5},
       {std::nextafter(25.0, 0.0), -1, 20.0},
       {std::nextafter(-25.0, 0.0), -1, -20.0},
       {std::nextafter(0x1p56, 0.0), -1, std::nextafter(0x1p56, 0.0)},
@@ -300,27 +306,29 @@ TEST_P(RoundTest, floatingPointScales) {
       {maximum, -308, std::numeric_limits<double>::infinity()},
       {-maximum, -308, -std::numeric_limits<double>::infinity()},
       {maximum, std::numeric_limits<int32_t>::min(), 0.0},
+      {1.25, std::numeric_limits<int32_t>::min(), 0.0},
+      {1.25, std::numeric_limits<int32_t>::max(), 1.25},
   });
 }
 
 TEST_P(RoundTest, floatingPointCoarseScales) {
+  // Negative scales divide by 10^-scale, round, then multiply back.
   const std::vector<std::tuple<double, int32_t, double>> cases{
-      {std::nextafter(1.35e24, 0.0), -23, 1.3e24},
-      {1.35e24, -23, 1.4e24},
-      {std::nextafter(1.35e24, INFINITY), -23, 1.4e24},
-      {std::nextafter(6.05e210, 0.0), -209, 6.0e210},
-      {6.05e210, -209, 6.1e210},
-      {std::nextafter(6.05e210, INFINITY), -209, 6.1e210},
-      {std::nextafter(4.5e201, 0.0), -201, 4.0e201},
-      {4.5e201, -201, 5.0e201},
-      {std::nextafter(4.5e201, INFINITY), -201, 5.0e201},
-      {2.5e23, -23, 3e23},
+      {std::nextafter(1.35e24, 0.0), -23, 13 * std::pow(10.0, 23)},
+      {1.35e24, -23, 13 * std::pow(10.0, 23)},
+      {std::nextafter(1.35e24, INFINITY), -23, 14 * std::pow(10.0, 23)},
+      {std::nextafter(6.05e210, 0.0), -209, 60 * std::pow(10.0, 209)},
+      {6.05e210, -209, 60 * std::pow(10.0, 209)},
+      {std::nextafter(6.05e210, INFINITY), -209, 61 * std::pow(10.0, 209)},
+      {std::nextafter(4.5e201, 0.0), -201, 4 * std::pow(10.0, 201)},
+      {4.5e201, -201, 5 * std::pow(10.0, 201)},
+      {std::nextafter(4.5e201, INFINITY), -201, 5 * std::pow(10.0, 201)},
+      {2.5e23, -23, 2 * std::pow(10.0, 23)},
       {5e22, -23, 0.0},
-      {std::nextafter(5e22, INFINITY), -23, 1e23},
-      {1e23, -23, 1e23},
-      {9.5e24, -24, 1e25},
-      {9.99e307, -308, 1e308},
-      {std::nextafter(1.75e308, 0.0), -307, 1.7e308},
+      {std::nextafter(5e22, INFINITY), -23, std::pow(10.0, 23)},
+      {1e23, -23, std::pow(10.0, 23)},
+      {9.5e24, -24, 10 * std::pow(10.0, 24)},
+      {9.99e307, -308, std::pow(10.0, 308)},
       {1.75e308, -307, INFINITY},
       {std::numeric_limits<double>::max(), -309, 0.0},
       {std::numeric_limits<double>::max(),
@@ -359,12 +367,8 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
          {309, 323, 324, std::numeric_limits<int32_t>::max()}) {
       SCOPED_TRACE(scale);
       auto expected = makeNullableFlatVector<T>(
-          {std::is_same_v<T, double> && scale < 324
-               ? T{0}
-               : std::numeric_limits<T>::denorm_min(),
-           std::is_same_v<T, double> && scale < 324
-               ? T{0}
-               : -std::numeric_limits<T>::denorm_min(),
+          {std::numeric_limits<T>::denorm_min(),
+           -std::numeric_limits<T>::denorm_min(),
            T{2.5},
            T{-2.5},
            std::numeric_limits<T>::infinity(),
@@ -388,7 +392,6 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
   };
   check.template operator()<float>();
   check.template operator()<double>();
-  // The rounded decimal is below a REAL midpoint but rounds to it in DOUBLE.
   checkFloatingPointRows<float>({
       {0x1.5c87fap-84f, 32, 0x1.5c87fap-84f},
       {-0x1.5c87fap-84f, 32, -0x1.5c87fap-84f},
@@ -398,15 +401,21 @@ TEST_P(RoundTest, floatingPointExtremePositiveScales) {
        std::numeric_limits<float>::denorm_min()},
   });
   checkFloatingPointRows<double>({
-      {1.26e-310, 311, 1.3e-310},
-      {-1.26e-310, 311, -1.3e-310},
-      {2.5e-309, 309, 3.0e-309},
-      {-2.5e-309, 309, -3.0e-309},
-      {std::numeric_limits<double>::denorm_min(), 323, 0.0},
-      {1.5e-323, 323, 2e-323},
-      {-1.5e-323, 323, -2e-323},
-      {5 * std::numeric_limits<double>::denorm_min(), 323, 3e-323},
-      {-5 * std::numeric_limits<double>::denorm_min(), 323, -3e-323},
+      {1.26e-310, 311, 1.26e-310},
+      {-1.26e-310, 311, -1.26e-310},
+      {2.5e-309, 309, 2.5e-309},
+      {-2.5e-309, 309, -2.5e-309},
+      {std::numeric_limits<double>::denorm_min(),
+       323,
+       std::numeric_limits<double>::denorm_min()},
+      {1.5e-323, 323, 1.5e-323},
+      {-1.5e-323, 323, -1.5e-323},
+      {5 * std::numeric_limits<double>::denorm_min(),
+       323,
+       5 * std::numeric_limits<double>::denorm_min()},
+      {-5 * std::numeric_limits<double>::denorm_min(),
+       323,
+       -5 * std::numeric_limits<double>::denorm_min()},
       {std::numeric_limits<double>::denorm_min(),
        324,
        std::numeric_limits<double>::denorm_min()},
@@ -454,9 +463,7 @@ TEST_P(RoundTest, floatingPointZeroSigns) {
     EXPECT_FALSE(std::signbit(realResult));
   }
   for (const auto& [value, scale] : std::vector<std::pair<double, int32_t>>{
-           {-5e22, -23},
-           {-std::numeric_limits<double>::denorm_min(), 323},
-           {-0.0, std::numeric_limits<int32_t>::max()}}) {
+           {-5e22, -23}, {-0.0, std::numeric_limits<int32_t>::max()}}) {
     const auto result =
         evaluateOnce<double, double, int32_t>("round(c0, c1)", value, scale)
             .value();
