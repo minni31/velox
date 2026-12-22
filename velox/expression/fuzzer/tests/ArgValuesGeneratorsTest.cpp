@@ -150,16 +150,19 @@ TEST(ArgValuesGeneratorsTest, pad) {
       state.reset();
       const auto inputs = generator.generate(signature, options, rng, state);
 
-      // Every argument must read an input column. A length left null would be
-      // filled with an arbitrary INTEGER expression.
+      // The length must read an input column. A length left null would be
+      // filled with an arbitrary INTEGER expression. The string and pad stay
+      // null so the fuzzer generates them as usual.
       ASSERT_EQ(inputs.size(), args.size());
       ASSERT_EQ(state.customInputGenerators_.size(), args.size());
-      for (auto j = 0; j < args.size(); ++j) {
-        const auto field =
-            std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
-                inputs[j]);
-        ASSERT_NE(field, nullptr);
-        EXPECT_EQ(field->name(), state.inputRowNames_[j]);
+      const auto lengthField =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(
+              inputs[1]);
+      ASSERT_NE(lengthField, nullptr);
+      EXPECT_EQ(lengthField->name(), state.inputRowNames_[1]);
+      EXPECT_EQ(inputs[0], nullptr);
+      if (args.size() == 3) {
+        EXPECT_EQ(inputs[2], nullptr);
       }
 
       // Only the length has a custom generator.

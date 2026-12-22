@@ -798,8 +798,12 @@ std::vector<core::TypedExprPtr> PadArgValuesGenerator::generate(
   const auto maxLength =
       static_cast<int32_t>(std::pow(10, rand<int32_t>(rng, 0, 4)));
 
+  // Only the length reads a bounded input column. The fuzzer generates the
+  // string and pad arguments as usual, including literals and nested
+  // expressions.
   const auto firstColumn = state.inputRowNames_.size() - signature.args.size();
-  std::vector<core::TypedExprPtr> inputExpressions;
+  std::vector<core::TypedExprPtr> inputExpressions(
+      signature.args.size(), nullptr);
   for (size_t i = 0; i < signature.args.size(); ++i) {
     if (i == 1) {
       state.customInputGenerators_.emplace_back(
@@ -812,10 +816,9 @@ std::vector<core::TypedExprPtr> PadArgValuesGenerator::generate(
     } else {
       state.customInputGenerators_.emplace_back(nullptr);
     }
-    inputExpressions.emplace_back(
-        std::make_shared<core::FieldAccessTypedExpr>(
-            signature.args[i], state.inputRowNames_[firstColumn + i]));
   }
+  inputExpressions[1] = std::make_shared<core::FieldAccessTypedExpr>(
+      signature.args[1], state.inputRowNames_[firstColumn + 1]);
   return inputExpressions;
 }
 

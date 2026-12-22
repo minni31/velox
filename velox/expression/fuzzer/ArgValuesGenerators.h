@@ -266,9 +266,10 @@ class LevenshteinArgValuesGenerator : public ArgValuesGenerator {
       ExpressionFuzzerState& state) override;
 };
 
-/// Generates arguments for Spark lpad and rpad. Reads each argument from an
-/// input column, with lengths from -10 to at most 10,000. Velox rejects
-/// lengths that pad the result beyond 1 MB, so random INTEGER lengths would
+/// Generates the length argument for Spark lpad and rpad from an input column,
+/// with values from -10 to at most 10,000. The string and pad arguments are
+/// left to the default generation. When the result needs padding, Velox
+/// rejects lengths over 1,048,576 characters, so random INTEGER lengths would
 /// mostly test that error. Spark has no such limit, so with Spark as the
 /// reference those lengths would also make Spark run out of memory.
 class PadArgValuesGenerator : public ArgValuesGenerator {
