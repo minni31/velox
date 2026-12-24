@@ -796,14 +796,16 @@ std::vector<core::TypedExprPtr> BitGetArgValuesGenerator::generate(
 
   int32_t minPosition = 0;
   int32_t maxPosition = width - 1;
-  // Select invalid positions per expression, not per row: one invalid row
-  // prevents the entire Spark batch from returning results.
+  // Keep most expressions entirely valid for Spark comparisons. In the
+  // error modes, mix in the adjacent valid position for TRY re-verification.
   switch (rand<int32_t>(rng, 0, 19)) {
     case 0:
-      minPosition = maxPosition = -1;
+      minPosition = -1;
+      maxPosition = 0;
       break;
     case 1:
-      minPosition = maxPosition = width;
+      minPosition = width - 1;
+      maxPosition = width;
       break;
     case 2:
       maxPosition = 0;

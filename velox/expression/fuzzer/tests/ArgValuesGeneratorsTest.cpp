@@ -144,11 +144,11 @@ TEST(ArgValuesGeneratorsTest, bitGet) {
 
     constexpr int kNumExpressions = 200;
     int numValidExpressions = 0;
-    bool sawNegative = false;
+    bool sawMixedNegative = false;
     bool sawZero = false;
     bool sawInterior = false;
     bool sawLastBit = false;
-    bool sawPastEnd = false;
+    bool sawMixedPastEnd = false;
     for (int i = 0; i < kNumExpressions; ++i) {
       state.reset();
       const auto args = generator.generate(signature, options, rng, state);
@@ -163,27 +163,31 @@ TEST(ArgValuesGeneratorsTest, bitGet) {
       const auto& positions = state.customInputGenerators_.front();
       ASSERT_NE(positions, nullptr);
 
-      bool allValid = true;
+      bool hasValid = false;
+      bool hasNegative = false;
+      bool hasPastEnd = false;
       for (int j = 0; j < 20; ++j) {
         const auto position = positions->generate().value<int32_t>();
         EXPECT_GE(position, -1);
         EXPECT_LE(position, width);
-        allValid &= position >= 0 && position < width;
-        sawNegative |= position == -1;
+        hasValid |= position >= 0 && position < width;
+        hasNegative |= position == -1;
+        hasPastEnd |= position == width;
         sawZero |= position == 0;
         sawInterior |= position > 0 && position < width - 1;
         sawLastBit |= position == width - 1;
-        sawPastEnd |= position == width;
       }
-      numValidExpressions += allValid;
+      numValidExpressions += !hasNegative && !hasPastEnd;
+      sawMixedNegative |= hasValid && hasNegative;
+      sawMixedPastEnd |= hasValid && hasPastEnd;
     }
 
     EXPECT_GT(numValidExpressions, kNumExpressions * 3 / 4);
-    EXPECT_TRUE(sawNegative);
+    EXPECT_TRUE(sawMixedNegative);
     EXPECT_TRUE(sawZero);
     EXPECT_TRUE(sawInterior);
     EXPECT_TRUE(sawLastBit);
-    EXPECT_TRUE(sawPastEnd);
+    EXPECT_TRUE(sawMixedPastEnd);
   }
 }
 
