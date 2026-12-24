@@ -61,7 +61,6 @@ velox_add_library(
   MapFromArrays.cpp
   MapFromEntries.cpp
   MapSort.cpp
-  Murmur3Hash.cpp
   RegexFunctions.cpp
   Size.cpp
   String.cpp

@@ -21,6 +21,7 @@
 
 #include "velox/functions/lib/Murmur3Hash32Base.h"
 #include "velox/functions/sparksql/JavaFloatingPoint.h"
+#include "velox/type/DecimalUtil.h"
 #include "velox/type/HugeInt.h"
 #include "velox/type/StringView.h"
 #include "velox/type/Timestamp.h"
@@ -30,8 +31,9 @@ namespace facebook::velox::functions::sparksql {
 /// Computes Spark-compatible Murmur3 hashes.
 ///
 /// Follows org.apache.spark.unsafe.hash.Murmur3_x86_32, using hashUnsafeBytes
-/// for byte sequences. Fixed-width methods stay in the header for inlining
-/// into per-row hash loops.
+/// for byte sequences. Defines `hashInt32`, `hashInt64`, `hashFloat`,
+/// `hashDouble`, `hashBytes`, `hashLongDecimal` and `hashTimestamp` in the
+/// header so they can be inlined into per-row hash loops.
 class Murmur3Hash final : public Murmur3Hash32Base {
  public:
   using SeedType = int32_t;
@@ -69,7 +71,11 @@ class Murmur3Hash final : public Murmur3Hash32Base {
   }
 
   /// Hashes a long decimal value using Spark's byte representation.
-  static uint32_t hashLongDecimal(int128_t input, uint32_t seed);
+  static uint32_t hashLongDecimal(int128_t input, uint32_t seed) {
+    char out[sizeof(int128_t)];
+    int32_t length = DecimalUtil::toByteArray(input, out);
+    return hashBytes(StringView(out, length), seed);
+  }
 
   /// Hashes a timestamp by its microsecond value.
   static uint32_t hashTimestamp(Timestamp input, uint32_t seed) {
