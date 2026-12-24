@@ -75,6 +75,8 @@ inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
 inline constexpr std::string_view kInvalidIndexOfZero =
     "SPARK:INVALID_INDEX_OF_ZERO";
+inline constexpr std::string_view kInvalidParameterValueBitPositionRange =
+    "SPARK:INVALID_PARAMETER_VALUE.BIT_POSITION_RANGE";
 /// LENGTH and START are sub-conditions of INVALID_PARAMETER_VALUE. Spark raises
 /// them when slice has a negative length or a start of 0.
 inline constexpr std::string_view kInvalidParameterValueLength =
