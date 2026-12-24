@@ -251,11 +251,10 @@ class InverseFCdfArgValuesGenerator : public ArgValuesGenerator {
       ExpressionFuzzerState& state) override;
 };
 
-/// Generates the scale of Spark round as a literal from -1,000 to at most
-/// 1,000, and leaves the number to the default generation. Spark rejects a
-/// scale that is not a literal, and most random INTEGER scales are large
-/// enough to overflow Spark's BigInteger arithmetic. Scales up to 1,000 still
-/// cover every decimal digit of DOUBLE values and coarse negative scales.
+/// Uses an INTEGER literal to satisfy Spark round's foldable scale requirement.
+/// When not null, the scale is sampled uniformly from [-bound, bound], with
+/// bound chosen uniformly from 1, 10, 100, and 1,000. This favors small scales
+/// while retaining large ones. Leaves the value argument to default generation.
 class RoundArgValuesGenerator : public ArgValuesGenerator {
  public:
   ~RoundArgValuesGenerator() override = default;
@@ -265,6 +264,11 @@ class RoundArgValuesGenerator : public ArgValuesGenerator {
       const VectorFuzzer::Options& options,
       FuzzerGenerator& rng,
       ExpressionFuzzerState& state) override;
+
+  void customizeLambdaArgs(
+      std::vector<core::TypedExprPtr>& args,
+      const VectorFuzzer::Options& options,
+      FuzzerGenerator& rng) override;
 };
 
 /// Generates arguments for Spark levenshtein. Reads each argument from an

@@ -101,14 +101,14 @@ TEST(ArgValuesGeneratorsTest, round) {
       .returnType = DOUBLE(),
       .constantArgs = {false, false},
   };
+  constexpr int kNumScales = 1'000;
+  int numSmallScales = 0;
   int32_t minScale = std::numeric_limits<int32_t>::max();
   int32_t maxScale = std::numeric_limits<int32_t>::min();
-  for (auto i = 0; i < 1'000; ++i) {
+  for (auto i = 0; i < kNumScales; ++i) {
     state.reset();
     const auto inputs = generator.generate(signature, options, rng, state);
 
-    // Spark requires a literal scale. The number stays null so the fuzzer
-    // generates it as usual.
     ASSERT_EQ(inputs.size(), 2);
     EXPECT_EQ(inputs[0], nullptr);
     EXPECT_TRUE(state.inputRowNames_.empty());
@@ -116,17 +116,30 @@ TEST(ArgValuesGeneratorsTest, round) {
         std::dynamic_pointer_cast<const core::ConstantTypedExpr>(inputs[1]);
     ASSERT_NE(constant, nullptr);
     ASSERT_EQ(constant->type()->kind(), TypeKind::INTEGER);
+    ASSERT_FALSE(constant->value().isNull());
     const auto scale = constant->value().value<int32_t>();
     EXPECT_GE(scale, -1'000);
     EXPECT_LE(scale, 1'000);
+    numSmallScales += scale >= -10 && scale <= 10;
     minScale = std::min(minScale, scale);
     maxScale = std::max(maxScale, scale);
   }
 
+  EXPECT_GT(numSmallScales, kNumScales * 2 / 5);
   // Covers coarse negative scales and positive scales beyond the 308 decimal
   // digits that 10^scale can represent as a DOUBLE.
   EXPECT_LT(minScale, -308);
   EXPECT_GT(maxScale, 308);
+
+  options.nullRatio = 1;
+  state.reset();
+  const auto inputs = generator.generate(signature, options, rng, state);
+  ASSERT_EQ(inputs.size(), 2);
+  const auto nullScale =
+      std::dynamic_pointer_cast<const core::ConstantTypedExpr>(inputs[1]);
+  ASSERT_NE(nullScale, nullptr);
+  EXPECT_EQ(nullScale->type()->kind(), TypeKind::INTEGER);
+  EXPECT_TRUE(nullScale->value().isNull());
 }
 
 TEST(ArgValuesGeneratorsTest, levenshtein) {
