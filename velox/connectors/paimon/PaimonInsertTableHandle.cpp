@@ -16,6 +16,10 @@
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <tuple>
 #include <unordered_set>
 
 #include <fmt/format.h>
@@ -23,6 +27,7 @@
 #include <folly/String.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/paimon/PaimonJava.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
@@ -135,6 +140,273 @@ std::optional<std::string> compressionExtension(
   return compression;
 }
 
+using ColumnStatsMode = PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+
+// Returns the stats mode that 'value' of the option 'key' names, as Paimon
+// Java's SimpleColStatsCollector.from() parses it: 'none', 'counts', 'full' or
+// 'truncate(<length>)' in any capitalization, with a length of decimal digits
+// greater than 0.
+ColumnStatsMode parseStatsMode(
+    const std::string& key,
+    const std::string& value) {
+  std::string mode{value};
+  folly::toLowerAscii(mode);
+  if (mode == "none") {
+    return {.kind = ColumnStatsMode::Kind::kNone};
+  }
+  if (mode == "counts") {
+    return {.kind = ColumnStatsMode::Kind::kCounts};
+  }
+  if (mode == "full") {
+    return {.kind = ColumnStatsMode::Kind::kFull};
+  }
+  constexpr std::string_view kTruncate{"truncate("};
+  if (mode.starts_with(kTruncate) && mode.ends_with(')')) {
+    const auto digits = std::string_view(mode).substr(
+        kTruncate.size(), mode.size() - kTruncate.size() - 1);
+    if (!digits.empty() && std::all_of(digits.begin(), digits.end(), isDigit)) {
+      const auto length = PaimonTableOptions::parseInteger(key, digits);
+      VELOX_USER_CHECK_GT(
+          length,
+          0,
+          "Paimon table option must have a truncate length greater than 0: {}",
+          key);
+      return {
+          .kind = ColumnStatsMode::Kind::kTruncate, .truncateLength = length};
+    }
+  }
+  VELOX_USER_FAIL(
+      "Paimon table option must be none, counts, full or truncate(<length>): {}",
+      key);
+}
+
+// Returns the stats mode of each column of 'rowType' with the table options
+// 'options'. See WriteOptions::statsModes.
+std::vector<ColumnStatsMode> statsModes(
+    const RowType& rowType,
+    const Options& options) {
+  int32_t numFirstColumns{-1};
+  if (const auto* value =
+          findOption(options, "metadata.stats-keep-first-n-columns")) {
+    numFirstColumns = PaimonTableOptions::parseInteger(
+        "metadata.stats-keep-first-n-columns", *value);
+  }
+  const auto defaultMode = parseStatsMode(
+      "metadata.stats-mode",
+      stringOption(options, "metadata.stats-mode", "truncate(16)"));
+  std::vector<ColumnStatsMode> modes;
+  modes.reserve(rowType.size());
+  for (int32_t i = 0; i < static_cast<int32_t>(rowType.size()); ++i) {
+    const auto key = fmt::format("fields.{}.stats-mode", rowType.nameOf(i));
+    if (const auto* value = findOption(options, key)) {
+      modes.emplace_back(parseStatsMode(key, *value));
+    } else if (numFirstColumns >= 0 && i >= numFirstColumns) {
+      modes.push_back({.kind = ColumnStatsMode::Kind::kNone});
+    } else {
+      modes.emplace_back(defaultMode);
+    }
+  }
+  return modes;
+}
+
+using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
+
+// Fails unless a file index of 'kind', which the option names 'type', takes
+// values of 'valueType', as Paimon Java's FastHash of a bloom filter and
+// BitmapTypeVisitor of a bitmap index do. 'column' names the index.
+void checkFileIndexType(
+    FileIndex::Kind kind,
+    const std::string& type,
+    const Type& valueType,
+    const std::string& column) {
+  bool supported{false};
+  if (!valueType.isDecimal()) {
+    switch (valueType.kind()) {
+      case TypeKind::TINYINT:
+      case TypeKind::SMALLINT:
+      case TypeKind::INTEGER:
+      case TypeKind::BIGINT:
+      case TypeKind::REAL:
+      case TypeKind::DOUBLE:
+      case TypeKind::VARCHAR:
+      case TypeKind::TIMESTAMP:
+        supported = true;
+        break;
+      case TypeKind::BOOLEAN:
+        supported = kind == FileIndex::Kind::kBitmap;
+        break;
+      case TypeKind::VARBINARY:
+        supported = kind == FileIndex::Kind::kBloomFilter;
+        break;
+      default:
+        break;
+    }
+  }
+  VELOX_USER_CHECK(
+      supported,
+      "Paimon file index does not support the column type: {} index of {} {}",
+      type,
+      column,
+      valueType.toString());
+}
+
+// Returns the file indexes of the columns 'rowType' that the table options
+// 'options' ask for, as Paimon Java's FileIndexOptions and DataFileIndexWriter
+// read them. See WriteOptions::fileIndexes.
+std::vector<FileIndex> fileIndexes(
+    const RowType& rowType,
+    const Options& options) {
+  constexpr std::string_view kPrefix{"file-index."};
+  constexpr std::string_view kColumnsSuffix{".columns"};
+  // Table options of each index by name, by index type and column.
+  using IndexOptions = std::map<std::string, std::string>;
+  using IndexColumn = PaimonTableOptions::IndexColumn;
+  std::map<std::pair<std::string, IndexColumn>, IndexOptions> indexes;
+  // Table options of the indexes of the keys of each map column, by index type
+  // and map column.
+  std::map<std::pair<std::string, std::string>, IndexOptions> mapIndexes;
+  for (const auto& [key, value] : options) {
+    if (!key.starts_with(kPrefix) || !key.ends_with(kColumnsSuffix)) {
+      continue;
+    }
+    VELOX_USER_CHECK_GE(
+        key.size(),
+        kPrefix.size() + kColumnsSuffix.size(),
+        "Paimon table option must name a file index type: {}",
+        key);
+    const auto type = key.substr(
+        kPrefix.size(), key.size() - kPrefix.size() - kColumnsSuffix.size());
+    for (const auto& name : PaimonTableOptions::splitList(value)) {
+      VELOX_USER_CHECK(
+          !PaimonTableOptions::isBlank(name),
+          "Paimon table option must not name an empty column: {}",
+          key);
+      auto column =
+          PaimonTableOptions::parseIndexColumn(PaimonTableOptions::trim(name));
+      if (column.mapKey.has_value()) {
+        mapIndexes.try_emplace({type, column.column});
+      }
+      indexes.try_emplace({type, std::move(column)});
+    }
+  }
+  for (const auto& [key, value] : options) {
+    if (!key.starts_with(kPrefix) || key.ends_with(kColumnsSuffix)) {
+      continue;
+    }
+    // Paimon Java ignores the other options that do not name an index type,
+    // a column and an option.
+    const auto parts = PaimonTableOptions::split(
+        std::string_view(key).substr(kPrefix.size()), '.');
+    if (parts.size() != 3) {
+      continue;
+    }
+    const std::string type{parts[0]};
+    const std::string name{parts[1]};
+    if (const auto it =
+            indexes.find({type, PaimonTableOptions::parseIndexColumn(name)});
+        it != indexes.end()) {
+      it->second.emplace(parts[2], key);
+      continue;
+    }
+    const auto it = mapIndexes.find({type, name});
+    VELOX_USER_CHECK(
+        it != mapIndexes.end(),
+        "Paimon table option must be for a column that a file index is of: {}",
+        key);
+    it->second.emplace(parts[2], key);
+  }
+
+  std::vector<FileIndex> result;
+  for (const auto& [typeAndColumn, indexOptions] : indexes) {
+    const auto& [type, column] = typeAndColumn;
+    const auto columnName = column.mapKey.has_value()
+        ? fmt::format("{}[{}]", column.column, *column.mapKey)
+        : column.column;
+    const auto channel = rowType.getChildIdxIfExists(column.column);
+    VELOX_USER_CHECK(
+        channel.has_value(),
+        "Paimon file index must be of a column of the table: {}",
+        columnName);
+    const auto* valueType = rowType.childAt(*channel).get();
+    // Options of the index, after those of the map column of a map key.
+    IndexOptions optionKeys;
+    if (column.mapKey.has_value()) {
+      VELOX_USER_CHECK_EQ(
+          valueType->kind(),
+          TypeKind::MAP,
+          "Paimon file index of a map key must be of a map column: {}",
+          columnName);
+      // Paimon Java's MapFileIndexMaintainer takes only CHAR, VARCHAR and
+      // STRING keys, which are all VARCHAR in Velox.
+      VELOX_USER_CHECK_EQ(
+          valueType->childAt(0)->kind(),
+          TypeKind::VARCHAR,
+          "Paimon file index of a map key must be of a map with VARCHAR keys: {}",
+          columnName);
+      valueType = valueType->childAt(1).get();
+      if (valueType->kind() == TypeKind::TIMESTAMP) {
+        VELOX_NYI(
+            "Paimon writes do not support file indexes of TIMESTAMP map "
+            "values yet: {}",
+            columnName);
+      }
+      optionKeys = mapIndexes.at({type, column.column});
+    }
+    for (const auto& [option, key] : indexOptions) {
+      optionKeys[option] = key;
+    }
+    FileIndex index{
+        .kind = PaimonTableOptions::fileIndexKind(type),
+        .column = column.column,
+        .mapKey = column.mapKey,
+    };
+    checkFileIndexType(index.kind, type, *valueType, columnName);
+
+    // Returns the table option of the index option 'option', or nullptr.
+    const auto findKey = [&](const std::string& option) -> const std::string* {
+      const auto it = optionKeys.find(option);
+      return it == optionKeys.end() ? nullptr : &it->second;
+    };
+    if (index.kind == FileIndex::Kind::kBloomFilter) {
+      if (const auto* key = findKey("items")) {
+        index.bloomFilterItems =
+            PaimonTableOptions::parseInteger(*key, options.at(*key));
+      }
+      if (const auto* key = findKey("fpp")) {
+        index.bloomFilterFpp =
+            PaimonTableOptions::parseDouble(*key, options.at(*key));
+      }
+      VELOX_USER_CHECK_GT(
+          index.bloomFilterBits(),
+          0,
+          "Paimon bloom filter index must have options that give it bits: {}",
+          columnName);
+    } else {
+      if (const auto* key = findKey("version")) {
+        index.bitmapVersion =
+            PaimonTableOptions::parseInteger(*key, options.at(*key));
+      }
+      VELOX_USER_CHECK(
+          index.bitmapVersion == 1 || index.bitmapVersion == 2,
+          "Paimon bitmap index version must be 1 or 2: {}",
+          columnName);
+      if (const auto* key = findKey("index-block-size")) {
+        index.bitmapIndexBlockSize =
+            PaimonTableOptions::parseMemorySize(*key, options.at(*key));
+      }
+    }
+    result.emplace_back(std::move(index));
+  }
+  std::sort(
+      result.begin(),
+      result.end(),
+      [](const FileIndex& left, const FileIndex& right) {
+        return std::tie(left.column, left.mapKey, left.kind) <
+            std::tie(right.column, right.mapKey, right.kind);
+      });
+  return result;
+}
+
 void checkPartitionKeys(
     const RowType& rowType,
     const std::vector<std::string>& partitionKeys) {
@@ -236,6 +508,14 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
       booleanOption(options, "partition.legacy-name", true);
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
+  writeOptions.statsModes = statsModes(*rowType, options);
+  writeOptions.fileIndexes = fileIndexes(*rowType, options);
+  if (const auto* threshold =
+          findOption(options, "file-index.in-manifest-threshold")) {
+    writeOptions.fileIndexInManifestThreshold =
+        PaimonTableOptions::parseMemorySize(
+            "file-index.in-manifest-threshold", *threshold);
+  }
   writeOptions.dataEvolution =
       booleanOption(options, "data-evolution.enabled", false);
   return writeOptions;
@@ -305,6 +585,29 @@ void addFieldIds(
 }
 
 } // namespace
+
+int32_t PaimonInsertTableHandle::WriteOptions::FileIndex::bloomFilterBits()
+    const {
+  // Java negates 'items' as a long and multiplies it by a double.
+  const auto numBits = PaimonJava::intCast(
+      static_cast<double>(-static_cast<int64_t>(bloomFilterItems)) *
+      std::log(bloomFilterFpp) / (std::log(2.0) * std::log(2.0)));
+  // Java rounds up to whole bytes, adding a byte to whole bytes, with int
+  // arithmetic that wraps.
+  return static_cast<int32_t>(
+      static_cast<uint32_t>(numBits) + static_cast<uint32_t>(8 - numBits % 8));
+}
+
+int32_t
+PaimonInsertTableHandle::WriteOptions::FileIndex::bloomFilterHashFunctions()
+    const {
+  // Java divides by 'items' as doubles, and casts the rounded long to an int,
+  // which keeps its low 32 bits.
+  const auto rounded = PaimonJava::round(
+      static_cast<double>(bloomFilterBits()) /
+      static_cast<double>(bloomFilterItems) * std::log(2.0));
+  return std::max(1, static_cast<int32_t>(static_cast<uint32_t>(rounded)));
+}
 
 PaimonInsertTableHandle::PaimonInsertTableHandle(
     std::string tablePath,

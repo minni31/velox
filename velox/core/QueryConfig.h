@@ -834,6 +834,16 @@ class QueryConfig {
       256ULL << 20,
       "Maximum scratch bytes per spill run for prefix-sort. 0 means no limit.")
 
+  /// Enables parallel single-copy gatherCopy batches during ExternalSorter
+  /// spill merge when a spill executor is configured.
+  VELOX_QUERY_CONFIG(
+      kSpillParallelMergeEnabled,
+      spillParallelMergeEnabled,
+      "spill_parallel_merge_enabled",
+      bool,
+      false,
+      "Enable parallel gatherCopy batches during ExternalSorter spill merge.")
+
   /// Specifies spill write buffer size in bytes. 0 disables buffering.
   VELOX_QUERY_CONFIG(
       kSpillWriteBufferSize,
@@ -1024,6 +1034,33 @@ class QueryConfig {
       "Bypass the build-side Bloom filter if its acceptance percentage meets "
       "or exceeds this value. 0 bypasses the Bloom filter without sampling.")
 
+  /// Maximum number of build-side rows for which hash probe outputs the
+  /// build-side columns as dictionaries over vectors extracted once per hash
+  /// table, instead of copying the values into every output row.  The build
+  /// rows must also average at least
+  /// 'hash_probe_dictionary_build_min_row_bytes'.  Does not apply when
+  /// spilling is enabled.  0 disables.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMaxRows,
+      hashProbeDictionaryBuildMaxRows,
+      "hash_probe_dictionary_build_max_rows",
+      uint32_t,
+      0,
+      "Maximum build-side rows for hash probe to output build-side columns as "
+      "dictionaries over vectors extracted once per hash table. 0 disables.")
+
+  /// Minimum average size in bytes of the build-side rows for hash probe to
+  /// output the build-side columns as dictionaries.  See
+  /// 'hash_probe_dictionary_build_max_rows'.
+  VELOX_QUERY_CONFIG(
+      kHashProbeDictionaryBuildMinRowBytes,
+      hashProbeDictionaryBuildMinRowBytes,
+      "hash_probe_dictionary_build_min_row_bytes",
+      uint64_t,
+      0,
+      "Minimum average bytes of build-side rows for hash probe to output "
+      "build-side columns as dictionaries.")
+
   /// The minimum number of table rows that can trigger the parallel hash join
   /// table build.
   VELOX_QUERY_CONFIG(
@@ -1117,6 +1154,19 @@ class QueryConfig {
       uint32_t,
       16,
       "Maximum bytes stored in prefix-sort buffer for a string key.")
+
+  /// Rollout switch enabling variable-length KeyEncoder prefix packing in
+  /// prefix-sort instead of fixed-width per-key slots. When enabled, keys
+  /// following a string key are also normalized and string keys are bounded by
+  /// prefixsort_normalized_key_max_bytes rather than
+  /// prefixsort_max_string_prefix_length.
+  VELOX_QUERY_CONFIG(
+      kPrefixSortPackedPrefixEnabled,
+      prefixSortPackedPrefixEnabled,
+      "prefixsort_packed_prefix_enabled",
+      bool,
+      false,
+      "Rollout switch enabling variable-length KeyEncoder packed prefix-sort mode (keys after strings also normalize; strings are bounded by prefixsort_normalized_key_max_bytes instead of prefixsort_max_string_prefix_length).")
 
   /// Enable query tracing flag.
   VELOX_QUERY_CONFIG(

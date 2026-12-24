@@ -53,6 +53,21 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_java_test PaimonJavaTest.cpp)
+  add_test(velox_paimon_java_test velox_paimon_java_test)
+  target_link_libraries(velox_paimon_java_test velox_paimon_java GTest::gtest GTest::gtest_main)
+
+  add_executable(velox_paimon_bloom_filter64_test PaimonBloomFilter64Test.cpp)
+  add_test(velox_paimon_bloom_filter64_test velox_paimon_bloom_filter64_test)
+  target_link_libraries(
+    velox_paimon_bloom_filter64_test
+    velox_paimon_bloom_filter64
+    Folly::folly
+    fmt::fmt
+    GTest::gtest
+    GTest::gtest_main
+  )
+
   add_executable(velox_paimon_table_handle_test PaimonTableHandleTest.cpp)
   add_test(velox_paimon_table_handle_test velox_paimon_table_handle_test)
   target_link_libraries(
@@ -62,6 +77,16 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_hive_connector
     GTest::gtest
     GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_schema_evolution_test PaimonSchemaEvolutionTest.cpp)
+  add_test(velox_paimon_schema_evolution_test velox_paimon_schema_evolution_test)
+  target_link_libraries(
+    velox_paimon_schema_evolution_test
+    velox_paimon_connector
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
   )
 
   add_executable(
@@ -169,12 +194,48 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       velox_hive_connector
       velox_exec_test_lib
       nimble_velox_selective
+      velox_dwio_orc_reader
       velox_type_fbhive
       velox_encode
       GTest::gtest
       GTest::gtest_main
     )
   endif()
+
+  # OSS builds have no Nimble writer factory, so the data sink test writes only
+  # Parquet files.
+  if(VELOX_ENABLE_PARQUET)
+    add_executable(velox_paimon_data_sink_test PaimonDataSinkTest.cpp)
+    add_test(
+      NAME velox_paimon_data_sink_test
+      COMMAND velox_paimon_data_sink_test
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(
+      velox_paimon_data_sink_test
+      velox_paimon_connector
+      velox_hive_connector
+      velox_exec_test_lib
+      velox_dwio_common_test_utils
+      velox_dwio_parquet_reader
+      velox_dwio_parquet_writer
+      re2::re2
+      GTest::gtest
+      GTest::gtest_main
+      GTest::gmock
+    )
+  endif()
+
+  add_executable(velox_paimon_file_index_writer_test PaimonFileIndexWriterTest.cpp)
+  add_test(velox_paimon_file_index_writer_test velox_paimon_file_index_writer_test)
+  target_link_libraries(
+    velox_paimon_file_index_writer_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
 
   add_executable(velox_paimon_split_test PaimonConnectorSplitTest.cpp)
   add_test(velox_paimon_split_test velox_paimon_split_test)
@@ -286,6 +347,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
+    GTest::gmock
     fmt::fmt
   )
 
@@ -303,6 +365,21 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
+  )
+
+  add_executable(velox_paimon_chars_test PaimonCharsTest.cpp)
+  add_test(
+    NAME velox_paimon_chars_test
+    COMMAND velox_paimon_chars_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_chars_test
+    velox_paimon_chars
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
   )
 
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)

@@ -226,6 +226,23 @@ Generic Configuration
      - Bypass the build-side Bloom filter if its acceptance percentage meets
        or exceeds this value. When set to 0, the Bloom filter is bypassed
        without sampling.
+   * - hash_probe_dictionary_build_max_rows
+     - integer
+     - 0
+     - Maximum number of build-side rows for which hash probe outputs the
+       build-side columns as dictionaries over vectors extracted once per hash
+       table, instead of copying the values into every output row.  This pays
+       off for a few large build-side rows matching many probe rows.  The build
+       rows must also average at least
+       ``hash_probe_dictionary_build_min_row_bytes``.  Does not apply when
+       spilling is enabled.  When set to 0, the build-side columns are always
+       copied.
+   * - hash_probe_dictionary_build_min_row_bytes
+     - integer
+     - 0
+     - Minimum average size in bytes of the build-side rows for hash probe to
+       output the build-side columns as dictionaries.  See
+       ``hash_probe_dictionary_build_max_rows``.
    * - debug.validate_output_from_operators
      - bool
      - false
@@ -266,6 +283,10 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - prefixsort_packed_prefix_enabled
+     - boolean
+     - false
+     - Rollout switch enabling variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none
@@ -643,6 +664,10 @@ Spilling
      - integer
      - 268435456
      - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
+   * - spill_parallel_merge_enabled
+     - bool
+     - false
+     - Enable parallel single-copy gatherCopy batches during ExternalSorter spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -908,7 +933,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
+       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true
