@@ -359,6 +359,32 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
           return parseVector<std::string>(val);
         });
 
+/* static */ Config::Entry<bool> Config::SHARED_DICTIONARY_ENABLED(
+    "nimble.shared_dictionary.enabled",
+    false);
+
+/* static */ Config::Entry<const std::vector<uint32_t>>
+    Config::SHARED_DICTIONARY_COLUMNS(
+        "nimble.shared_dictionary.columns",
+        {},
+        [](const std::vector<uint32_t>& val) { return folly::join(",", val); },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<uint32_t>(val);
+        });
+
+/* static */ Config::Entry<const std::vector<uint32_t>>
+    Config::SHARED_DICTIONARY_EXCLUDED_COLUMNS(
+        "nimble.shared_dictionary.excluded_columns",
+        {},
+        [](const std::vector<uint32_t>& val) { return folly::join(",", val); },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<uint32_t>(val);
+        });
+
+/* static */ Config::Entry<bool> Config::SHARED_DICTIONARY_COMPRESS_ALPHABET(
+    "nimble.shared_dictionary.compress_alphabet",
+    false);
+
 /* static */ Config::Entry<std::string> Config::FLUSH_POLICY_CONFIG(
     "nimble.flush_policy_config",
     "");
@@ -532,6 +558,14 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
 /* static */ Config::Entry<bool> Config::MAINLY_CONSTANT_NESTED_ESTIMATE(
     "nimble.mainlyconstant.nested_estimate",
     false);
+
+/* static */ Config::Entry<RleCandidateTypes> Config::RLE_CANDIDATE_TYPES(
+    "nimble.rle.candidate_types",
+    RleCandidateTypes{},
+    [](const RleCandidateTypes& types) { return toString(types); },
+    [](const std::string& /* key */, const std::string& val) {
+      return parseRleCandidateTypes(val);
+    });
 
 /* static */ Config::Entry<bool> Config::FIXED_BIT_WIDTH_TYPED_LANES(
     "nimble.fixedbitwidth.typed_lanes",

@@ -195,6 +195,10 @@ TEST_F(PaimonBucketFunctionTest, bucketKeys) {
   EXPECT_THAT(
       paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", " \t"}}),
       ElementsAre("a"));
+  // Java's whitespace also takes the separators '\x1c' to '\x1f'.
+  EXPECT_THAT(
+      paimonBucketKeys(*rowType, {}, {"a"}, {{"bucket-key", " \x1c"}}),
+      ElementsAre("a"));
 
   // Names are not trimmed.
   VELOX_ASSERT_THROW(
@@ -511,30 +515,6 @@ TEST_F(PaimonBucketFunctionTest, charKeys) {
   EXPECT_EQ(
       partitionsOf(*copy->create(1'000, false), *chars),
       partitionsOf(*spec.create(1'000, false), *chars));
-}
-
-TEST_F(PaimonBucketFunctionTest, padPaimonChars) {
-  // Values of 4 characters or more need no padding, so the vector comes back
-  // as is.
-  const VectorPtr full =
-      makeNullableFlatVector<std::string>({"abcd", "abcde", std::nullopt});
-  EXPECT_EQ(padPaimonChars(full, 4, pool()), full);
-
-  // Shorter values get spaces up to 4 characters, counted as code points.
-  // Nulls stay null.
-  const auto values = makeNullableFlatVector<std::string>(
-      {"", "ab", kUnicode, "abcde", std::nullopt});
-  test::assertEqualVectors(
-      makeNullableFlatVector<std::string>(
-          {"    ", "ab  ", kUnicode + " ", "abcde", std::nullopt}),
-      padPaimonChars(values, 4, pool()));
-
-  // Encoded vectors pad their values.
-  const auto dictionary = wrapInDictionary(
-      makeIndices({1, 0}), makeFlatVector<std::string>({"x", "abcd"}));
-  test::assertEqualVectors(
-      makeFlatVector<std::string>({"abcd", "x   "}),
-      padPaimonChars(dictionary, 4, pool()));
 }
 
 TEST_F(PaimonBucketFunctionTest, bucketToPartition) {

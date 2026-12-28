@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -49,17 +50,77 @@ struct PaimonFieldId {
   static PaimonFieldId create(const folly::dynamic& obj);
 };
 
-/// Field IDs of the nodes of data file schemas, as Paimon Java's writers stamp
-/// them. Every node of a file schema but the root has an ID: the fields of
-/// rows their own, and the element of an array and the key and value of a map
-/// one that Paimon Java's SpecialFields derives from the ID of the closest
-/// field and from how many collections deep in that field the child is.
-/// Derived IDs that overflow wrap around as Java's int does.
+/// Names and field IDs of the columns that Paimon adds to the columns of a
+/// table, as Paimon Java's SpecialFields has them, and the field IDs of the
+/// nodes of data file schemas, as Paimon Java's writers stamp them.
+///
+/// Paimon primary-key data and changelog files lay out each row as
+///
+///   [_KEY_<key>..., _SEQUENCE_NUMBER, _VALUE_KIND, <table columns>...]
+///
+/// where the key columns are the primary key without the partition columns.
+/// Files written with data-file.thin-mode=true omit the _KEY_ columns, since
+/// the table columns already hold the keys. Append-only files hold only the
+/// table columns. At the file format level (Parquet, ORC, Nimble) these are
+/// regular columns — the file format has no special knowledge of them.
+///
+/// Every node of a file schema but the root has an ID: the fields of rows
+/// their own, and the element of an array and the key and value of a map one
+/// that Paimon Java's SpecialFields derives from the ID of the closest field
+/// and from how many collections deep in that field the child is. Derived IDs
+/// that overflow wrap around as Java's int does.
 class PaimonSpecialFields {
  public:
   /// Key of the schema attribute that holds the field ID of a node in ORC and
   /// Nimble files.
   static constexpr std::string_view kFieldIdAttribute{"paimon.id"};
+
+  /// BIGINT column holding the sequence number that orders the versions of a
+  /// key.
+  static constexpr std::string_view kSequenceNumberColumn{"_SEQUENCE_NUMBER"};
+
+  /// Field ID of the _SEQUENCE_NUMBER column of primary-key data files, as
+  /// Paimon Java's SpecialFields.SEQUENCE_NUMBER has it.
+  static constexpr int32_t kSequenceNumberFieldId{
+      std::numeric_limits<int32_t>::max() - 1};
+
+  /// TINYINT column holding the PaimonRowKind of each row.
+  static constexpr std::string_view kValueKindColumn{"_VALUE_KIND"};
+
+  /// Field ID of the _VALUE_KIND column of primary-key data files, as Paimon
+  /// Java's SpecialFields.VALUE_KIND has it.
+  static constexpr int32_t kValueKindFieldId{
+      std::numeric_limits<int32_t>::max() - 2};
+
+  /// Column of the row ID of each row of an append-only table with row
+  /// tracking, as Paimon Java's SpecialFields.ROW_ID names it.
+  static constexpr std::string_view kRowIdColumn{"_ROW_ID"};
+
+  /// VARCHAR column of Paimon Java's audit_log and binlog system tables that
+  /// holds the kind of each row as paimonRowKindString() returns it. Readers
+  /// take it from _VALUE_KIND, and append-only tables have only INSERT rows.
+  static constexpr std::string_view kRowKindColumn{"rowkind"};
+
+  /// Field ID of the rowkind column of Paimon Java's audit_log and binlog
+  /// system tables, as Paimon Java's SpecialFields.ROW_KIND has it. Data files
+  /// have no such column.
+  static constexpr int32_t kRowKindFieldId{
+      std::numeric_limits<int32_t>::max() - 4};
+
+  /// INT column of the level of the data file of each row, which Paimon Java's
+  /// readers of primary-key tables add, as Paimon Java's SpecialFields.LEVEL
+  /// names it.
+  static constexpr std::string_view kLevelColumn{"_LEVEL"};
+
+  /// Name prefix of the key columns.
+  static constexpr std::string_view kKeyColumnPrefix{"_KEY_"};
+
+  /// Returns the field ID of the _KEY_<name> column of primary-key data files
+  /// that copies the key column with field ID 'fieldId', as Paimon Java's
+  /// SpecialFields.KEY_FIELD_ID_START + 'fieldId' gives it.
+  static constexpr int32_t keyFieldId(int32_t fieldId) {
+    return std::numeric_limits<int32_t>::max() / 2 + fieldId;
+  }
 
   /// Returns the field ID of each node of 'rowType' in pre-order, as
   /// dwio::common::TypeWithId numbers the nodes. Entry 0, the row itself, has
@@ -70,10 +131,12 @@ class PaimonSpecialFields {
       const RowType& rowType,
       const std::vector<PaimonFieldId>& fieldIds);
 
-  /// Returns the Parquet field IDs of the columns of 'rowType', as Paimon
-  /// Java's Parquet writer gives them. 'fieldIds' are the field IDs of the
-  /// columns of 'rowType'.
-  static std::vector<dwio::common::FieldId> parquetFieldIds(
+  /// Returns the field IDs of the columns of 'rowType' as a tree that mirrors
+  /// the type, with the IDs that Paimon Java derives for the elements of arrays
+  /// and the keys and values of maps. Readers of every format and Parquet
+  /// writers take this form; preorderFieldIds() returns the same IDs
+  /// flattened. 'fieldIds' are the field IDs of the columns of 'rowType'.
+  static std::vector<dwio::common::FieldId> fieldIdTree(
       const RowType& rowType,
       const std::vector<PaimonFieldId>& fieldIds);
 };

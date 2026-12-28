@@ -226,6 +226,23 @@ Generic Configuration
      - Bypass the build-side Bloom filter if its acceptance percentage meets
        or exceeds this value. When set to 0, the Bloom filter is bypassed
        without sampling.
+   * - hash_probe_dictionary_build_max_rows
+     - integer
+     - 0
+     - Maximum number of build-side rows for which hash probe outputs the
+       build-side columns as dictionaries over vectors extracted once per hash
+       table, instead of copying the values into every output row.  This pays
+       off for a few large build-side rows matching many probe rows.  The build
+       rows must also average at least
+       ``hash_probe_dictionary_build_min_row_bytes``.  Does not apply when
+       spilling is enabled.  When set to 0, the build-side columns are always
+       copied.
+   * - hash_probe_dictionary_build_min_row_bytes
+     - integer
+     - 0
+     - Minimum average size in bytes of the build-side rows for hash probe to
+       output the build-side columns as dictionaries.  See
+       ``hash_probe_dictionary_build_max_rows``.
    * - debug.validate_output_from_operators
      - bool
      - false
@@ -266,6 +283,10 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - prefixsort_packed_prefix_enabled
+     - boolean
+     - true
+     - Enables variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none
@@ -643,6 +664,10 @@ Spilling
      - integer
      - 268435456
      - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
+   * - spill_parallel_merge_enabled
+     - bool
+     - false
+     - Enable parallel single-copy gatherCopy batches during ExternalSorter spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer
      - 29
@@ -908,7 +933,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
+       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true
@@ -1776,7 +1802,7 @@ Cudf Hive Connector Configuration (Experimental)
 ------------------------------------------------
 These configurations apply to the cuDF Hive connector (Parquet reader/writer via cuDF).
 Connector config is initialized on velox runtime startup and is shared among queries as the default config.
-Each query can override the config by setting the corresponding session property.
+A query can override settings that have a corresponding session property.
 Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/api/libcudf/stable/classcudf_1_1io_1_1parquet__reader__options>`_ (used with the chunked reader when applicable).
 
 .. list-table::
@@ -1808,6 +1834,11 @@ Reader options map to `libcudf parquet_reader_options <https://docs.rapids.ai/ap
      - bool
      - false
      - Whether to serialize I/O submission batches to prevent requests from concurrent splits from interleaving.
+   * - cudf.hive.parsed-footer-cache-bytes
+     - N/A
+     - integer
+     - 0
+     - Maximum estimated host bytes of parsed Parquet footers retained per cuDF Hive connector. Zero disables caching. No Velox memory pool tracks this memory. Only cacheable splits with a known file size and a positive modification time qualify. Custom open options, remote KvikIO reads and scans that ignore missing files bypass the cache. The cache does not apply to Iceberg.
    * - parquet.reader.use-pandas-metadata
      - parquet.reader.use_pandas_metadata
      - bool

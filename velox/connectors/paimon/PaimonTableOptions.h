@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +69,15 @@ class PaimonTableOptions {
   static constexpr const char* kDeletionVectorsEnabled =
       "deletion-vectors.enabled";
 
+  /// Whether each row of an append-only table has a row ID and a sequence
+  /// number, which its _ROW_ID and _SEQUENCE_NUMBER columns read.
+  static constexpr const char* kRowTrackingEnabled = "row-tracking.enabled";
+
+  /// Whether the audit_log and binlog tables of a primary-key table have the
+  /// _SEQUENCE_NUMBER column.
+  static constexpr const char* kTableReadSequenceNumberEnabled =
+      "table-read.sequence-number.enabled";
+
   /// Whether compaction looks up keys in higher levels even if no other option
   /// asks for it.
   static constexpr const char* kForceLookup = "force-lookup";
@@ -92,6 +102,62 @@ class PaimonTableOptions {
   /// groups let a DELETE row replace the merged row of its key.
   static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
       "partial-update.remove-record-on-sequence-group";
+
+  /// VARCHAR column whose values give the row kinds of the rows that writes
+  /// take.
+  static constexpr const char* kRowKindField = "rowkind.field";
+
+  /// Whether writes skip UPDATE_BEFORE rows.
+  static constexpr const char* kIgnoreUpdateBefore = "ignore-update-before";
+
+  /// Number of buckets of each partition: greater than 0 for fixed buckets, or
+  /// -1 for dynamic buckets of a primary-key table and unaware buckets of an
+  /// append-only table. Primary-key tables also take -2, the postpone bucket.
+  static constexpr const char* kBucket = "bucket";
+
+  /// Comma-separated columns whose hash picks the bucket of a row.
+  static constexpr const char* kBucketKey = "bucket-key";
+
+  /// Function that maps the bucket key of a row to its bucket. See
+  /// PaimonBucketFunctionType.
+  static constexpr const char* kBucketFunctionType = "bucket-function.type";
+
+  /// Whether the files of a bucket of an append-only table keep the order of
+  /// their rows. True unless set.
+  static constexpr const char* kBucketAppendOrdered = "bucket-append-ordered";
+
+  /// Whether files of an append-only table may write some of the columns of
+  /// rows that other files hold.
+  static constexpr const char* kDataEvolutionEnabled = "data-evolution.enabled";
+
+  /// Whether writes skip compactions and snapshot expiration, which a
+  /// dedicated compaction job then runs. False unless set.
+  static constexpr const char* kWriteOnly = "write-only";
+
+  /// Older name of kWriteOnly, which Paimon Java reads when kWriteOnly is not
+  /// set.
+  static constexpr const char* kWriteCompactionSkip = "write.compaction-skip";
+
+  /// Whether the data files of a primary-key table leave out the _KEY_
+  /// columns, which copy columns of the table.
+  static constexpr const char* kDataFileThinMode = "data-file.thin-mode";
+
+  /// Stats mode of the columns that do not set one with fieldStatsMode():
+  /// 'none', 'counts', 'full' or 'truncate(<length>)'. 'truncate(16)' unless
+  /// set.
+  static constexpr const char* kMetadataStatsMode = "metadata.stats-mode";
+
+  /// Number of first columns of data files that collect stats. All unless
+  /// set.
+  static constexpr const char* kMetadataStatsKeepFirstNColumns =
+      "metadata.stats-keep-first-n-columns";
+
+  /// Size of the memory that buffers the rows of a primary-key table that
+  /// writes take, a memory size.
+  static constexpr const char* kWriteBufferSize = "write-buffer-size";
+
+  /// Size of data files at which writes start new files, a memory size.
+  static constexpr const char* kTargetFileSize = "target-file-size";
 
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
@@ -127,6 +193,10 @@ class PaimonTableOptions {
   /// 'fields.<column>.ts-field'.
   static std::string fieldTsField(std::string_view column);
 
+  /// Returns the name of the option that sets the stats mode of 'column',
+  /// 'fields.<column>.stats-mode'. Its value is as of kMetadataStatsMode.
+  static std::string fieldStatsMode(std::string_view column);
+
   /// Parses 'value' of the boolean option 'key': 'true' or 'false' in any
   /// capitalization.
   static bool parseBoolean(std::string_view key, std::string_view value);
@@ -134,6 +204,13 @@ class PaimonTableOptions {
   /// Parses 'value' of the int option 'key' as Java's Integer.parseInt does:
   /// an optional sign, then decimal digits.
   static int32_t parseInteger(std::string_view key, std::string_view value);
+
+  /// Parses 'value' of the double option 'key' as Java's Double.parseDouble
+  /// does: a decimal number with an optional sign, fraction, exponent and 'f',
+  /// 'F', 'd' or 'D' suffix, or 'NaN' or 'Infinity' with an optional sign,
+  /// without the characters up to ' ' around it. Hexadecimal numbers, which
+  /// Java also takes, fail.
+  static double parseDouble(std::string_view key, std::string_view value);
 
   /// Parses 'value' of the memory size option 'key' as Paimon Java's
   /// MemorySize.parse does, and returns it in bytes. The value is decimal
@@ -148,6 +225,67 @@ class PaimonTableOptions {
   /// does: drops trailing empty fields, and returns a value without commas
   /// whole, even an empty one.
   static std::vector<std::string> splitList(std::string_view value);
+
+  /// Splits 'value' at 'delimiter' as Java's String.split() does with a
+  /// pattern of only 'delimiter': drops trailing empty fields, and returns a
+  /// value without 'delimiter' whole, even an empty one.
+  static std::vector<std::string_view> split(
+      std::string_view value,
+      char delimiter);
+
+  /// Returns 'value' without the characters up to ' ' around it, as Java's
+  /// String.trim() removes them.
+  static std::string_view trim(std::string_view value);
+
+  /// Returns whether 'value' is empty or holds only the ASCII characters that
+  /// Java's Character.isWhitespace() takes: ' ', '\t' to '\r', and '\x1c' to
+  /// '\x1f'.
+  static bool isBlank(std::string_view value);
+
+  /// Column of a file index, as a 'file-index.<type>.columns' option names
+  /// it: 'column', or 'column[key]' for an index of the values of key 'key'
+  /// in the maps of map column 'column'. For example, 'attrs[color]' indexes
+  /// the value of 'color' in the map of 'attrs' of each row, or a null for a
+  /// null map or a map without 'color'.
+  struct IndexColumn {
+    /// The column, a map column for an index of a map key.
+    std::string column{};
+
+    /// The key of the map entries whose values the index is of. Unset for an
+    /// index of the values of 'column'.
+    std::optional<std::string> mapKey{};
+
+    auto operator<=>(const IndexColumn& other) const = default;
+  };
+
+  /// Parses 'name', a column of a 'file-index.<type>.columns' option, as
+  /// Paimon Java's FileIndexOptions does: a name with a '[' that ends with ']'
+  /// names the map key between its first '[' and the last ']', of the column
+  /// before that '['. Any other name names a column.
+  static IndexColumn parseIndexColumn(std::string_view name);
+
+  /// Type of a file index, as the 'file-index.<type>.columns' option names it.
+  enum class FileIndexKind {
+    /// 'bloom-filter': a bloom filter of the hashes of the values.
+    kBloomFilter,
+    /// 'bitmap': the rows of each value.
+    kBitmap,
+    /// 'bsi': the rows of each bit of the integer values, a bit-sliced index.
+    kBsi,
+    /// 'range-bitmap': the sorted values in a dictionary, and a bit-sliced
+    /// index of the position of the value of each row in it.
+    kRangeBitmap,
+  };
+
+  /// Returns the kind of file index that 'type' of a
+  /// 'file-index.<type>.columns' option names. Throws a user error for a type
+  /// that Paimon Java does not have.
+  static FileIndexKind fileIndexKind(std::string_view type);
 };
+
+/// Returns whether 'character' is a decimal digit, '0' to '9'.
+inline bool isDigit(char character) {
+  return character >= '0' && character <= '9';
+}
 
 } // namespace facebook::velox::connector::paimon
