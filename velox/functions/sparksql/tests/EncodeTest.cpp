@@ -586,6 +586,40 @@ TEST_F(EncodeTest, outputBufferOwnership) {
   }
 }
 
+TEST_F(EncodeTest, retainedOutputCapacity) {
+  constexpr size_t kNumCodePoints = 64 * 1024;
+  const std::string ascii(4 * kNumCodePoints, 'A');
+  const std::vector<std::tuple<std::string, std::string, std::string>> goldens{
+      {"UTF-8", ascii + "\xE2\x82", ascii + "\xEF\xBF\xBD"},
+      {"UTF-16",
+       repeat("\xE2\x82\xAC", kNumCodePoints),
+       "\xFE\xFF" + repeat("\x20\xAC", kNumCodePoints)},
+      {"UTF-32",
+       repeat("\xF0\x9F\x98\x80", kNumCodePoints),
+       repeat(std::string_view("\x00\x01\xF6\x00", 4), kNumCodePoints)},
+  };
+  for (const auto& [charset, input, expected] : goldens) {
+    SCOPED_TRACE(charset);
+    auto inputs = makeFlatVector<std::string>({input, ""});
+    auto result = evaluate<FlatVector<StringView>>(
+        fmt::format("encode(c0, '{}')", charset), makeRowVector({inputs}));
+    ASSERT_FALSE(result->isNullAt(0));
+    EXPECT_EQ(result->valueAt(0), StringView(expected));
+
+    // UTF-8 may also retain input buffers; measure only output allocations.
+    size_t outputCapacity{0};
+    for (const auto& buffer : result->stringBuffers()) {
+      if (std::ranges::find(inputs->stringBuffers(), buffer) ==
+          inputs->stringBuffers().end()) {
+        outputCapacity += buffer->capacity();
+      }
+    }
+    EXPECT_GE(outputCapacity, expected.size());
+    // Allow allocator rounding without allowing a worst-case reservation.
+    EXPECT_LT(outputCapacity, 2 * expected.size());
+  }
+}
+
 TEST_F(EncodeTest, utf8) {
   EXPECT_EQ(encode("hello", "UTF-8"), "hello");
   EXPECT_EQ(encode("Spark SQL", "UTF-8"), "Spark SQL");

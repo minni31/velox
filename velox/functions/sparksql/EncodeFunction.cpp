@@ -28,6 +28,7 @@
 #include <folly/Range.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/external/utf8proc/utf8procImpl.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/functions/lib/string/StringCore.h"
@@ -140,6 +141,19 @@ size_t decodeCodePointWithAsciiFastPath(
   return decodeCodePoint(input, inputSize, position, codePoint);
 }
 
+// Size new allocations using the same replacement grouping as the write pass.
+template <typename CodePointWidth>
+size_t encodedSize(const StringView& input, CodePointWidth width) {
+  size_t size{0};
+  for (size_t position{0}; position < input.size();) {
+    char32_t codePoint;
+    position += decodeCodePointWithAsciiFastPath(
+        input.data(), input.size(), position, codePoint);
+    size += width(codePoint);
+  }
+  return size;
+}
+
 size_t writeUtf8(char32_t codePoint, char* output) {
   if (codePoint <= 0x7F) {
     output[0] = static_cast<char>(codePoint);
@@ -205,7 +219,9 @@ Status encodeUtf8(exec::StringWriter& result, const StringView& input) {
     return Status::OK();
   }
   // Each malformed byte can expand to a three-byte replacement character.
-  result.reserve(input.size() * 3);
+  if (input.size() > result.capacity() / 3) {
+    result.reserve(encodedSize(input, utf8proc_codepoint_length));
+  }
   size_t position{0};
   size_t outputPosition{0};
   while (position < input.size()) {
@@ -311,8 +327,14 @@ Status encodeUtf16(exec::StringWriter& result, const StringView& input) {
     result.resize(0);
     return Status::OK();
   }
+  constexpr size_t kBomSize = includeBom ? 2 : 0;
+  const auto capacity = result.capacity();
   // ASCII and malformed bytes require at most one UTF-16 unit per input byte.
-  result.reserve(input.size() * 2 + (includeBom ? 2 : 0));
+  if (capacity < kBomSize || input.size() > (capacity - kBomSize) / 2) {
+    const auto size = encodedSize(
+        input, [](char32_t codePoint) { return codePoint <= 0xFFFF ? 2 : 4; });
+    result.reserve(kBomSize + size);
+  }
   size_t outputPosition{0};
   if (includeBom) {
     result.data()[outputPosition++] =
@@ -336,7 +358,9 @@ Status encodeUtf32(
     exec::StringWriter& result,
     const StringView& input,
     bool bigEndian) {
-  result.reserve(input.size() * 4);
+  if (input.size() > result.capacity() / 4) {
+    result.reserve(encodedSize(input, [](char32_t) { return 4; }));
+  }
   size_t inputPosition{0};
   size_t outputPosition{0};
   while (inputPosition < input.size()) {
