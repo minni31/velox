@@ -18,6 +18,12 @@
 
 #include <folly/String.h>
 
+#include <algorithm>
+#include <array>
+#include <string>
+#include <string_view>
+#include <utility>
+
 #include "velox/common/fuzzer/Utils.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 
@@ -184,13 +190,15 @@ namespace facebook::velox::fuzzer {
 
 namespace {
 std::vector<UTF8CharList> getStringEncodings() {
-  static const std::unordered_map<std::string, UTF8CharList> kEncodings = {
-      {"ASCII", ASCII},
-      {"UNICODE_CASE_SENSITIVE", UNICODE_CASE_SENSITIVE},
-      {"EXTENDED_UNICODE", EXTENDED_UNICODE},
-      {"MATHEMATICAL_SYMBOLS", MATHEMATICAL_SYMBOLS},
-      {"ALPHABETIC", ALPHABETIC},
-      {"NUMERIC", NUMERIC}};
+  static constexpr std::array<std::pair<std::string_view, UTF8CharList>, 6>
+      kEncodings{{
+          {"ASCII", ASCII},
+          {"UNICODE_CASE_SENSITIVE", UNICODE_CASE_SENSITIVE},
+          {"EXTENDED_UNICODE", EXTENDED_UNICODE},
+          {"MATHEMATICAL_SYMBOLS", MATHEMATICAL_SYMBOLS},
+          {"ALPHABETIC", ALPHABETIC},
+          {"NUMERIC", NUMERIC},
+      }};
 
   std::vector<std::string> encodingNames;
   folly::split(',', FLAGS_velox_fuzzer_string_encodings, encodingNames);
@@ -198,14 +206,24 @@ std::vector<UTF8CharList> getStringEncodings() {
   std::vector<UTF8CharList> encodings;
   encodings.reserve(encodingNames.size());
   for (const auto& encodingName : encodingNames) {
-    const auto name = folly::trimWhitespace(encodingName).str();
-    const auto it = kEncodings.find(name);
-    VELOX_USER_CHECK(
-        it != kEncodings.end(),
-        "Unknown string encoding '{}'. Supported values are ASCII, "
-        "UNICODE_CASE_SENSITIVE, EXTENDED_UNICODE, MATHEMATICAL_SYMBOLS, "
-        "ALPHABETIC, and NUMERIC.",
-        name);
+    const std::string_view name = folly::trimWhitespace(encodingName);
+    const auto it = std::find_if(
+        kEncodings.begin(), kEncodings.end(), [&](const auto& encoding) {
+          return encoding.first == name;
+        });
+    if (it == kEncodings.end()) {
+      std::string supportedNames;
+      for (const auto& encoding : kEncodings) {
+        if (!supportedNames.empty()) {
+          supportedNames += ", ";
+        }
+        supportedNames += encoding.first;
+      }
+      VELOX_USER_FAIL(
+          "Unknown string encoding. Supported values: {}. Got: '{}'",
+          supportedNames,
+          name);
+    }
     encodings.push_back(it->second);
   }
   return encodings;
