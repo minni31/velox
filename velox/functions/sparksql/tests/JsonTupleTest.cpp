@@ -95,9 +95,11 @@ class JsonTupleTest : public SparkFunctionBaseTest {
 
 TEST_F(JsonTupleTest, basic) {
   testJsonTuple(
-      {R"({"a":1,"b":"x","c":true,"d":{"e" : [1, null]}})",
-       R"({"b":"y"})",
-       std::nullopt},
+      {
+          R"({"a":1,"b":"x","c":true,"d":{"e" : [1, null]}})",
+          R"({"b":"y"})",
+          std::nullopt,
+      },
       {"a", "b", "c", "d", "e"},
       makeRowVector({
           makeNullableFlatVector<std::string>(
