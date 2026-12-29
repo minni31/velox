@@ -62,6 +62,8 @@ bool findComparatorInput(
   return true;
 }
 
+// Returns false if 'expr' calls a function that is nondeterministic or not
+// registered.
 bool isDeterministicTransform(const core::TypedExprPtr& expr) {
   if (const auto* lambda =
           dynamic_cast<const core::LambdaTypedExpr*>(expr.get())) {

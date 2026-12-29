@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "velox/core/Expressions.h"
+#include "velox/expression/ExprConstants.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/SimpleComparisonMatcher.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -188,25 +189,40 @@ TEST_F(SimpleComparisonMatcherTest, transformSafety) {
 }
 
 TEST_F(SimpleComparisonMatcherTest, comparatorShape) {
-  const auto inputType = ROW({"a"}, {ARRAY(INTEGER())});
+  const auto inputType = ROW("a", ARRAY(INTEGER()));
   SimpleComparisonChecker checker;
-  const auto parseComparator = [&](const std::string& comparator) {
-    const auto parsed = parseExpression(
-        fmt::format("array_sort(a, (x, y) -> {})", comparator), inputType);
-    return std::dynamic_pointer_cast<const core::LambdaTypedExpr>(
-        parsed->inputs()[1]);
-  };
   const auto matches = [&](const core::LambdaTypedExpr& lambda) {
     return checker.isSimpleComparison(prefix_, lambda).has_value();
   };
 
-  const auto lambda = parseComparator("if(x < y, -1, if(x > y, 1, 0))");
+  const auto lambda = std::dynamic_pointer_cast<const core::LambdaTypedExpr>(
+      parseExpression(
+          "array_sort(a, (x, y) -> if(x < y, -1, if(x > y, 1, 0)))", inputType)
+          ->inputs()[1]);
   EXPECT_TRUE(matches(*lambda));
   EXPECT_FALSE(matches(
       core::LambdaTypedExpr(ROW({"x", "y", "z"}, INTEGER()), lambda->body())));
 
-  EXPECT_FALSE(matches(*parseComparator("if(x < y, -1)")));
-  EXPECT_FALSE(matches(*parseComparator("if(x < y, -1, if(x > y, 1))")));
+  // The SQL parser rejects two-argument IF, but plans may contain it.
+  const auto withoutElse = [](const core::TypedExprPtr& ifExpr) {
+    return std::make_shared<core::CallTypedExpr>(
+        ifExpr->type(),
+        expression::kIf,
+        ifExpr->inputs()[0],
+        ifExpr->inputs()[1]);
+  };
+  const auto& body = lambda->body();
+  EXPECT_FALSE(
+      matches(core::LambdaTypedExpr(lambda->signature(), withoutElse(body))));
+  EXPECT_FALSE(matches(
+      core::LambdaTypedExpr(
+          lambda->signature(),
+          std::make_shared<core::CallTypedExpr>(
+              body->type(),
+              expression::kIf,
+              body->inputs()[0],
+              body->inputs()[1],
+              withoutElse(body->inputs()[2])))));
 }
 
 } // namespace
