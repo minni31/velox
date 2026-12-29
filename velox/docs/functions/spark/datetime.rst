@@ -717,16 +717,22 @@ quotes is not checked. Outside quotes, these are rejected:
   :spark:func:`unix_timestamp` and :spark:func:`to_unix_timestamp`.
 * Five or more consecutive ``G``, ``M``, ``L``, ``E``, ``Q`` or ``q``, or seven or more ``y``.
 * The letters ``b``, ``C``, ``f``, ``i``, ``I``, ``j``, ``J``, ``l``, ``o``, ``P``, ``r``, ``R``,
-  ``t``, ``T`` and ``U``, which Spark does not recognize. The error code is
-  ``SPARK:INVALID_DATETIME_PATTERN.WITH_SUGGESTION``.
+  ``t``, ``T`` and ``U``, which Spark does not recognize.
 * More consecutive letters than Spark accepts: three or more ``d``, ``h``, ``H``, ``k``, ``K``,
-  ``m`` or ``s``, four or more ``D``, two or more ``a``, five or more ``z``, six or more ``Z``,
-  or ten or more ``S``. The error code is
-  ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``.
+  ``m`` or ``s``, four or more ``D``, two or more ``a``, five or more ``z``, six or more ``x``
+  or ``Z``, or ten or more ``S``.
 * The reserved characters ``#``, ``{`` and ``}``, and a ``]`` that does not close an optional
-  section. The error code is
-  ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``.
+  section.
 * A ``[``, since optional sections are not supported. Spark accepts them.
+* The letter ``x``, since the zone offset is not supported. Spark accepts one to five ``x``.
+
+For the unrecognized letters, the letter counts, the reserved characters and ``]``, the error
+code follows Spark. It is ``SPARK:INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION``
+when Spark 2.4's formatter accepts the pattern, that is, its quotes are closed and every letter
+outside quotes is one of ``G``, ``y``, ``Y``, ``M``, ``L``, ``w``, ``W``, ``D``, ``d``, ``F``,
+``E``, ``u``, ``a``, ``H``, ``k``, ``K``, ``h``, ``m``, ``s``, ``S``, ``z``, ``Z`` and ``X``.
+Otherwise, it is ``SPARK:INVALID_DATETIME_PATTERN.WITH_SUGGESTION``. For example, ``ddd`` gets
+the first code and ``ddd C`` gets the second.
 
 A NULL input returns NULL without checking the pattern. ::
 

@@ -30,10 +30,14 @@ namespace facebook::velox::functions::sparksql {
 ///   b, C, f, i, I, j, J, l, o, P, r, R, t, T and U.
 /// - More consecutive letters than java.time accepts: three or more d, h, H,
 ///   k, K, m or s, four or more D, two or more a, five or more z, six or more
-///   Z, or ten or more S.
+///   x or Z, or ten or more S.
 /// - The reserved characters #, { and }.
 /// - '[' and ']'. Velox does not support optional sections, and Spark rejects
 ///   a ']' that does not close one.
+/// - 'x', since Velox does not support the zone offset that it stands for.
+///
+/// The errors from java.time checks carry Spark's error code, which depends on
+/// whether java.text.SimpleDateFormat accepts the whole pattern.
 void validateDateTimePattern(std::string_view pattern, bool isParsing);
 
 } // namespace facebook::velox::functions::sparksql

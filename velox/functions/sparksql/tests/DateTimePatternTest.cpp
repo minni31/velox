@@ -141,6 +141,41 @@ TEST(DateTimePatternTest, letterCounts) {
       "Datetime pattern contains reserved character: #");
 }
 
+TEST(DateTimePatternTest, errorCode) {
+  // The code depends on whether java.text.SimpleDateFormat accepts the whole
+  // pattern.
+  for (const auto* pattern : {"ddd C", "ddd O", "ddd'"}) {
+    SCOPED_TRACE(pattern);
+    VELOX_ASSERT_USER_THROW_CODE(
+        validateDateTimePattern(pattern, /*isParsing=*/false),
+        spark_error_code::kInvalidDatetimePatternWithSuggestion,
+        "Too many letters in datetime pattern: ddd");
+  }
+  VELOX_ASSERT_USER_THROW_CODE(
+      validateDateTimePattern("ddd 'C'", /*isParsing=*/false),
+      spark_error_code::
+          kInconsistentBehaviorCrossVersionDatetimePatternRecognition,
+      "Too many letters in datetime pattern: ddd");
+  VELOX_ASSERT_USER_THROW_CODE(
+      validateDateTimePattern("yyyy] O", /*isParsing=*/false),
+      spark_error_code::kInvalidDatetimePatternWithSuggestion,
+      "Datetime pattern contains ']' without previous '['");
+}
+
+TEST(DateTimePatternTest, zoneOffsetLetter) {
+  for (const auto* pattern : {"x", "yyyy-MM-dd xxxxx"}) {
+    SCOPED_TRACE(pattern);
+    VELOX_ASSERT_USER_THROW(
+        validateDateTimePattern(pattern, /*isParsing=*/false),
+        "Datetime pattern letter is not supported: x");
+  }
+  VELOX_ASSERT_USER_THROW_CODE(
+      validateDateTimePattern("xxxxxx", /*isParsing=*/false),
+      spark_error_code::kInvalidDatetimePatternWithSuggestion,
+      "Too many letters in datetime pattern: xxxxxx");
+  validateDateTimePattern("yyyy 'x'", /*isParsing=*/false);
+}
+
 TEST(DateTimePatternTest, quotedText) {
   for (const auto isParsing : {true, false}) {
     SCOPED_TRACE(isParsing);
@@ -238,7 +273,7 @@ TEST(DateTimePatternTest, unrecognizedLetters) {
   }
 
   validateDateTimePattern(
-      "G y D M L d Q q E F a h K k H m s S VV v z O X x Z g",
+      "G y D M L d Q q E F a h K k H m s S VV v z O X Z g",
       /*isParsing=*/false);
 
   // Spark's letter checks run first.
