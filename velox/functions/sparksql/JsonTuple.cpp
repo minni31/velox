@@ -23,7 +23,7 @@
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/EvalCtx.h"
 #include "velox/expression/StringWriter.h"
-#include "velox/expression/UdfTypeResolver.h"
+#include "velox/expression/VectorWriters.h"
 #include "velox/functions/prestosql/json/SIMDJsonUtil.h"
 #include "velox/functions/sparksql/GetJsonObject.h"
 
