@@ -635,6 +635,56 @@ TEST_F(ArraySortTest, rewriteTag) {
   EXPECT_EQ(newLambda->body()->tag(), "28");
 }
 
+TEST_F(ArraySortTest, stableKeys) {
+  // Use more elements than std::sort orders with insertion sort, so that an
+  // unstable sort reorders elements with equal keys.
+  std::vector<int32_t> values;
+  std::vector<int32_t> even;
+  std::vector<int32_t> odd;
+  std::vector<int32_t> negative;
+  for (int32_t i = 0; i < 32; ++i) {
+    values.insert(values.end(), {2 * i + 1, -i - 1, 2 * i});
+    even.push_back(2 * i);
+    odd.push_back(2 * i + 1);
+    negative.push_back(-i - 1);
+  }
+  const auto input = makeRowVector({makeArrayVector<int32_t>({values})});
+
+  auto concat = [&](const std::vector<std::vector<int32_t>>& groups) {
+    std::vector<int32_t> result;
+    for (const auto& group : groups) {
+      result.insert(result.end(), group.begin(), group.end());
+    }
+    return makeArrayVector<int32_t>({result});
+  };
+
+  auto assertSorted = [&](const std::string& expression,
+                          const VectorPtr& expected) {
+    SCOPED_TRACE(expression);
+    assertEqualVectors(expected, evaluate(expression, input));
+    assertEqualVectors(
+        expected, evaluateSimplified<BaseVector>(expression, input));
+  };
+
+  // Negative elements have null keys.
+  assertSorted(
+      "array_sort(c0, x -> if(x < 0, cast(null as integer), mod(x, 2)))",
+      concat({even, odd, negative}));
+  assertSorted(
+      "array_sort_desc(c0, x -> if(x < 0, cast(null as integer), mod(x, 2)))",
+      concat({odd, even, negative}));
+
+  // Comparators are rewritten to key lambdas. mod(x, 2) is -1 for negative x.
+  assertSorted(
+      "array_sort(c0, (x, y) -> if(mod(x, 2) < mod(y, 2), -1, "
+      "if(mod(x, 2) > mod(y, 2), 1, 0)))",
+      concat({negative, even, odd}));
+  assertSorted(
+      "array_sort(c0, (x, y) -> if(mod(x, 2) < mod(y, 2), 1, "
+      "if(mod(x, 2) > mod(y, 2), -1, 0)))",
+      concat({odd, even, negative}));
+}
+
 TEST_F(ArraySortTest, unsupporteLambda) {
   auto data = makeRowVector({
       makeArrayVectorFromJson<int32_t>({
