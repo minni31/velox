@@ -22,10 +22,14 @@
 namespace facebook::velox::functions {
 namespace {
 
+// Returns false if 'expr' uses both comparator parameters or a nested lambda
+// declares a parameter with either name. Otherwise, returns true and sets
+// 'input' to the comparator parameter that 'expr' uses, if any. Any other
+// input column is a capture.
 bool findComparatorInput(
     const core::TypedExprPtr& expr,
-    const std::string& leftName,
-    const std::string& rightName,
+    std::string_view leftName,
+    std::string_view rightName,
     core::FieldAccessTypedExprPtr& input) {
   if (const auto* lambda =
           dynamic_cast<const core::LambdaTypedExpr*>(expr.get())) {
@@ -79,8 +83,8 @@ bool isDeterministicTransform(const core::TypedExprPtr& expr) {
 class ComparatorOperandMatcher : public Matcher {
  public:
   ComparatorOperandMatcher(
-      const std::string& leftName,
-      const std::string& rightName,
+      std::string_view leftName,
+      std::string_view rightName,
       core::TypedExprPtr& operand,
       core::FieldAccessTypedExprPtr& input)
       : leftName_{leftName},
@@ -99,8 +103,8 @@ class ComparatorOperandMatcher : public Matcher {
   }
 
  private:
-  const std::string& leftName_;
-  const std::string& rightName_;
+  const std::string_view leftName_;
+  const std::string_view rightName_;
   core::TypedExprPtr& operand_;
   core::FieldAccessTypedExprPtr& input_;
 };
@@ -205,9 +209,6 @@ std::optional<SimpleComparison> SimpleComparisonChecker::isSimpleComparison(
   }
   const auto& leftName = expr.signature()->nameOf(0);
   const auto& rightName = expr.signature()->nameOf(1);
-  if (leftName == rightName) {
-    return std::nullopt;
-  }
   const auto operandMatcher = [&](core::TypedExprPtr& operand,
                                   core::FieldAccessTypedExprPtr& input) {
     return std::make_shared<ComparatorOperandMatcher>(

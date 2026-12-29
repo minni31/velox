@@ -15,6 +15,7 @@
  */
 #include <gtest/gtest.h>
 
+#include "velox/core/Expressions.h"
 #include "velox/expression/VectorFunction.h"
 #include "velox/functions/lib/SimpleComparisonMatcher.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -170,17 +171,42 @@ TEST_F(SimpleComparisonMatcherTest, transformSafety) {
 
   checkTransforms("x * scale", "y * scale", true);
   checkTransforms("x * scale", "y * other_scale", false);
+  checkTransforms("x * x", "y * y", true);
   checkTransforms("x + y", "y + x", false);
+  checkTransforms("x", "x", false);
   checkTransforms("scale", "other_scale", false);
   checkTransforms("x + random()", "y + random()", false);
   checkTransforms(
       "element_at(transform(weights, w -> w * x), 1)",
       "element_at(transform(weights, w -> w * y), 1)",
       true);
+  // Renaming 'x' to 'y' would bind it to the nested lambda parameter.
   checkTransforms(
-      "x + element_at(transform(weights, y -> y), 1)",
-      "y + element_at(transform(weights, y -> y), 1)",
+      "element_at(transform(weights, y -> x), 1)",
+      "element_at(transform(weights, y -> y), 1)",
       false);
+}
+
+TEST_F(SimpleComparisonMatcherTest, comparatorShape) {
+  const auto inputType = ROW({"a"}, {ARRAY(INTEGER())});
+  SimpleComparisonChecker checker;
+  const auto parseComparator = [&](const std::string& comparator) {
+    const auto parsed = parseExpression(
+        fmt::format("array_sort(a, (x, y) -> {})", comparator), inputType);
+    return std::dynamic_pointer_cast<const core::LambdaTypedExpr>(
+        parsed->inputs()[1]);
+  };
+  const auto matches = [&](const core::LambdaTypedExpr& lambda) {
+    return checker.isSimpleComparison(prefix_, lambda).has_value();
+  };
+
+  const auto lambda = parseComparator("if(x < y, -1, if(x > y, 1, 0))");
+  EXPECT_TRUE(matches(*lambda));
+  EXPECT_FALSE(matches(
+      core::LambdaTypedExpr(ROW({"x", "y", "z"}, INTEGER()), lambda->body())));
+
+  EXPECT_FALSE(matches(*parseComparator("if(x < y, -1)")));
+  EXPECT_FALSE(matches(*parseComparator("if(x < y, -1, if(x > y, 1))")));
 }
 
 } // namespace
