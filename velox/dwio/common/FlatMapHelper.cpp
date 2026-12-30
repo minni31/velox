@@ -681,7 +681,7 @@ void copyImpl<TypeKind::ROW>(
   }
   const auto& sourceRow = static_cast<const RowVector&>(source);
   auto& targetRow = static_cast<RowVector&>(target);
-  const auto& rowType = type->asRow();
+  const auto& rowType = static_cast<const RowType&>(*type);
   // Even for null rows, later appends depend on the nested ARRAY/MAP offsets.
   for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
     copy(
@@ -945,7 +945,7 @@ void copyOneImpl<TypeKind::ROW>(
   copyNull(target, targetIndex, source, sourceIndex);
   const auto& sourceRow = static_cast<const RowVector&>(source);
   auto& targetRow = static_cast<RowVector&>(target);
-  const auto& rowType = type->asRow();
+  const auto& rowType = static_cast<const RowType&>(*type);
   // Even for null rows, later appends depend on the nested ARRAY/MAP offsets.
   for (size_t i = 0; i < sourceRow.childrenSize(); ++i) {
     copyOne(

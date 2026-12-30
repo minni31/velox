@@ -2689,8 +2689,7 @@ TEST_F(TestReader, readFlatMapWithNullRowValues) {
   config->set(dwrf::Config::FLATTEN_MAP, true);
   config->set(dwrf::Config::MAP_FLAT_COLS, {0});
   // A scan spec would select the selective reader instead.
-  auto [writer, reader] = createWriterReader(
-      {input}, nullptr, pool(), dataIoStats_, metadataIoStats_, config);
+  auto reader = writeAndCreateReader({input}, nullptr, config);
   RowReaderOptions options;
   options.setReturnFlatVector(true);
   auto rowReader = reader->createRowReader(options);

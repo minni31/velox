@@ -37,6 +37,8 @@ TEST_F(FlatMapHelperTest, nullRows) {
           makeArrayVectorFromJson<int64_t>({"[10]", "[20, 21]", "[]", "[30]"}),
           makeMapVectorFromJson<int64_t, int64_t>(
               {R"({"1": 10})", R"({"2": 20})", "{}", R"({"3": 30})"}),
+          makeRowVector({makeMapVectorFromJson<int64_t, int64_t>(
+              {R"({"4": 40})", R"({"5": 50})", "{}", R"({"6": 60})"})}),
       },
       [](auto row) { return row == 1 || row == 2; });
   const auto& type = source->type();
